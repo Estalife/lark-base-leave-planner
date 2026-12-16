@@ -30,7 +30,10 @@ for (const method of ['log', 'error', 'warn', 'info']) {
     typeof a === 'string' ? maskLarkIds(a) : a instanceof Error ? maskLarkIds(a.stack || a.message) : a));
 }
 
-const PORT = process.env.PORT || 3000;
+const PORT = process.env.PORT || 3000; // local runs only (npm start); Vercel ignores it
+// On Vercel, keeps the function running until background work (cache warming, refreshes)
+// finishes. Elsewhere it does nothing and the work simply runs in the long-lived process.
+const { waitUntil } = require('@vercel/functions');
 const APP_ID = process.env.LARK_APP_ID;
 const APP_SECRET = process.env.LARK_APP_SECRET;
 const LARK_HOST = process.env.LARK_HOST || 'https://open.larksuite.com';
@@ -150,7 +153,7 @@ function searchRecords(token, tableId, filter, label, expect, { ttl = QUERY_TTL_
   }
   if (age < stale) {
     // Old answer now, fresh one in the background; the response says so (see leaveCalendar).
-    entry.inflight.catch(() => {});
+    waitUntil(entry.inflight.catch(() => {}));
     const stats = callStats.getStore();
     if (stats) stats.servedStale = true;
     return Promise.resolve(entry.value);
@@ -216,7 +219,8 @@ async function createRecord(token, fields) {
 
 // Upload one file into the Base (as the user) for an attachment field; returns its file_token.
 // Lark's single-request upload takes up to 20 MB.
-const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+// Vercel refuses requests over 4.5 MB; a 3 MB file is about 4 MB once base64-encoded.
+const MAX_ATTACHMENT_BYTES = 3 * 1024 * 1024;
 async function uploadAttachment(token, { name, type, bytes }) {
   const stats = callStats.getStore();
   if (stats) stats.calls++;
@@ -241,7 +245,7 @@ function cleanAttachment(a) {
   if (!name || typeof a.data !== 'string') return { error: 'The attachment could not be read. Choose the file again.' };
   const bytes = Buffer.from(a.data, 'base64');
   if (!bytes.length) return { error: 'The attached file is empty.' };
-  if (bytes.length > MAX_ATTACHMENT_BYTES) return { error: 'The attachment is larger than 20 MB.' };
+  if (bytes.length > MAX_ATTACHMENT_BYTES) return { error: 'The attachment is larger than 3 MB.' };
   return { file: { name, type: String(a.type || '').slice(0, 100), bytes } };
 }
 
@@ -440,9 +444,7 @@ async function loadMyEntitlements(token, me) {
       // Blank or invalid: the default in leave-config.json applies.
       validityMonths: (() => {
         const n = parse.numberOf(f[NF.validityMonths]);
-        if (!(Number.isInteger(n) && n > 0)) return null;
-        longestValidity = Math.max(longestValidity, n);
-        return n;
+        return Number.isInteger(n) && n > 0 ? n : null;
       })(),
       start: dateOf(f[NF.startDate]),
       end: dateOf(f[NF.endDate]),
@@ -456,25 +458,67 @@ async function loadMyEntitlements(token, me) {
 // leave older than two validity periods before 1 Jan of this year can't affect any balance
 // shown (the second period covers older leave that used up allocations later leave would
 // otherwise take). Older requests are left out of the app, including its history list.
-let longestValidity = LEAVE_CFG.allocationValidityMonths; // raised as entitlement rows are read
-function requestsCutoff() {
+// The validity used is the longest on the user's own entitlement rows (default if none).
+function requestsCutoff(validityMonths) {
   const jan1 = leave.todayIn(TZ).slice(0, 4) + '-01-01';
-  return entitlements.addMonths(jan1, -2 * longestValidity);
+  return entitlements.addMonths(jan1, -2 * validityMonths);
 }
-async function loadMyRequests(token, me) {
-  const from = requestsCutoff();
+const longestValidityOf = (ents) =>
+  Math.max(LEAVE_CFG.allocationValidityMonths, ...ents.map((e) => e.validityMonths || 0));
+// Each user's longest validity, remembered from their last entitlement read on this server.
+// Only a guess for the first query: answers that need it exact use loadMine(), which checks it.
+const knownValidity = new Map();
+const guessCutoff = (me) => requestsCutoff(knownValidity.get(me) || LEAVE_CFG.allocationValidityMonths);
+
+// opts.from: earliest End date to include (default: the remembered cut-off).
+// opts.before: include only End dates before this date (used to fetch a missing gap only).
+async function loadMyRequests(token, me, opts = {}) {
+  await listLeaveFields(token); // the Base's own field spellings, before building the filter
+  const from = opts.from || guessCutoff(me);
+  const before = opts.before;
   const day = (d) => ['ExactDate', String(leave.dateToMs(d, TZ))];
-  const filter = allOf(
-    anyOf([is(F.applicant, me)]),
-    anyOf([
-      { field_name: F.endDate, operator: 'isGreater', value: day(entitlements.addDays(from, -1)) },
-      { field_name: F.endDate, operator: 'isEmpty', value: [] },
-    ]),
-  );
-  const recent = (r) => !(r.end || r.start) || (r.end || r.start) >= from;
-  const rows = await searchRecords(token, BASE_TABLE_ID, filter, 'requests: mine (recent)',
-    (r) => userIn(r.fields?.[F.applicant], [me]) && recent(normalizeRecord(r)));
-  return rows.map(normalizeRecord).filter((r) => r.applicantIds.includes(me) && recent(r));
+  const filter = before
+    ? allOf(
+      anyOf([is(F.applicant, me)]),
+      { conjunction: 'and', conditions: [
+        { field_name: F.endDate, operator: 'isGreater', value: day(entitlements.addDays(from, -1)) },
+        { field_name: F.endDate, operator: 'isLess', value: day(before) },
+      ] },
+    )
+    : allOf(
+      anyOf([is(F.applicant, me)]),
+      anyOf([
+        { field_name: F.endDate, operator: 'isGreater', value: day(entitlements.addDays(from, -1)) },
+        { field_name: F.endDate, operator: 'isEmpty', value: [] },
+      ]),
+    );
+  const keep = (r) => {
+    const last = r.end || r.start;
+    if (before) return !!last && last >= from && last < before;
+    return !last || last >= from;
+  };
+  const rows = await searchRecords(token, BASE_TABLE_ID, filter, before ? 'requests: mine (older gap)' : 'requests: mine (recent)',
+    (r) => userIn(r.fields?.[F.applicant], [me]) && keep(normalizeRecord(r)));
+  return rows.map(normalizeRecord).filter((r) => r.applicantIds.includes(me) && keep(r));
+}
+
+// My entitlements and my requests, for balances and checks. Both are read at the same time,
+// using the remembered cut-off for the requests. Once the entitlement rows are in, the exact
+// cut-off comes from their Validity (months); if it reaches further back than the guess
+// (a longer validity, first time on this server), only the missing older stretch is read.
+async function loadMine(token, me) {
+  const guess = guessCutoff(me);
+  const [ents, records] = await Promise.all([loadMyEntitlements(token, me), loadMyRequests(token, me, { from: guess })]);
+  const validity = longestValidityOf(ents);
+  knownValidity.set(me, validity);
+  const exact = requestsCutoff(validity);
+  if (exact < guess) {
+    const older = await loadMyRequests(token, me, { from: exact, before: guess });
+    const seen = new Set(records.map((r) => r.id));
+    records.push(...older.filter((r) => !seen.has(r.id)));
+  }
+  // A shorter validity than guessed: drop what's older than the exact cut-off.
+  return { ents, records: records.filter((r) => !(r.end || r.start) || (r.end || r.start) >= exact) };
 }
 
 // Leave requests of other people, restricted to the given applicants and statuses.
@@ -488,6 +532,7 @@ const baseStatus = (canonical) => statusOptionNames.get(canonical) || canonical;
 // range (optional): { from, to } dates; only leave overlapping it is returned (calendar paging).
 async function loadRequestsOf(token, applicantIds, statuses, label, range, cacheOpts) {
   if (!applicantIds.length || !statuses.length) return [];
+  await listLeaveFields(token); // field and status spellings, before building the filter
   const groups = [
     anyOf(applicantIds.map((id) => is(F.applicant, id))),
     anyOf(statuses.map((st) => is(F.status, baseStatus(st)))),
@@ -510,9 +555,10 @@ async function loadRequestsOf(token, applicantIds, statuses, label, range, cache
 }
 
 // Just my own requests, with status info: enough to check or submit a request.
+// With entitlements too, since every caller needs both.
 async function loadMyLeaveData(session) {
-  const [info, records] = await Promise.all([loadStatusInfo(session.token), loadMyRequests(session.token, session.openId)]);
-  return { ...info, records };
+  const [info, { ents, records }] = await Promise.all([loadStatusInfo(session.token), loadMine(session.token, session.openId)]);
+  return { ...info, records, ents };
 }
 
 // Status options and leave types from the leave table's field list (cached).
@@ -572,7 +618,7 @@ function plannedLeaves(requests, today) {
 
 async function leaveBalance(session) {
   const me = session.openId;
-  const [myEnts, myReqs] = await Promise.all([loadMyEntitlements(session.token, me), loadMyRequests(session.token, me)]);
+  const { ents: myEnts, records: myReqs } = await loadMine(session.token, me);
   const today = leave.todayIn(TZ);
   const types = [...new Set([...myEnts.map((e) => e.leaveType), ...myReqs.map((r) => r.leaveType)])].filter(Boolean);
   return {
@@ -630,7 +676,7 @@ function projectedBalances(userId, ents, records, date) {
 
 async function leaveProjection(session, date) {
   if (!entitlements.isDate(date)) return { status: 400, body: { error: 'Give a date as YYYY-MM-DD.' } };
-  const [ents, records] = await Promise.all([loadMyEntitlements(session.token, session.openId), loadMyRequests(session.token, session.openId)]);
+  const { ents, records } = await loadMine(session.token, session.openId);
   return { status: 200, body: { date, today: leave.todayIn(TZ), balances: projectedBalances(session.openId, ents, records, date) } };
 }
 
@@ -651,7 +697,8 @@ function validationContext(session, d, ents, today, excludeId) {
 // Apply page: my requests (all of them: balances and checks need them), my balances and
 // holidays. Team leave for the calendar comes month by month from /api/leave/calendar.
 async function leaveApplyData(session) {
-  const [d, ents, holidays] = await Promise.all([loadMyLeaveData(session), loadMyEntitlements(session.token, session.openId), loadHolidays(session.token)]);
+  const [d, holidays] = await Promise.all([loadMyLeaveData(session), loadHolidays(session.token)]);
+  const ents = d.ents;
   const today = leave.todayIn(TZ);
   const me = session.openId;
   const myEvents = d.records
@@ -829,13 +876,15 @@ async function leaveApprovals(session) {
 }
 
 async function leaveCheck(session, body) {
-  const [d, ents] = await Promise.all([loadMyLeaveData(session), loadMyEntitlements(session.token, session.openId)]);
+  const d = await loadMyLeaveData(session);
+  const ents = d.ents;
   const today = leave.todayIn(TZ);
   return entitlements.validateRequest(cleanRequest(body), validationContext(session, d, ents, today, body.recordId || undefined));
 }
 
 async function leaveSubmit(session, body) {
-  const [d, ents] = await Promise.all([loadMyLeaveData(session), loadMyEntitlements(session.token, session.openId)]);
+  const d = await loadMyLeaveData(session);
+  const ents = d.ents;
   const today = leave.todayIn(TZ);
   const req = cleanRequest(body);
   const mine = d.records.filter((r) => r.applicantIds.includes(session.openId));
@@ -945,15 +994,25 @@ async function leaveAction(session, body) {
 }
 
 function readJsonBody(req, limit = 1024 * 1024) {
+  // On Vercel the body may already have been read for us (req.body).
+  if (Object.getOwnPropertyDescriptor(req, 'body')) {
+    let b;
+    try { b = req.body; } catch { return Promise.reject(new Error('Invalid JSON body')); }
+    if (Buffer.isBuffer(b) || typeof b === 'string') {
+      if (b.length > limit) return Promise.reject(new Error('Request body too large'));
+      try { return Promise.resolve(JSON.parse(b.toString('utf8') || '{}')); } catch { return Promise.reject(new Error('Invalid JSON body')); }
+    }
+    if (b && typeof b === 'object') return Promise.resolve(b);
+  }
   return new Promise((resolve, reject) => {
     let size = 0;
     const chunks = [];
     req.on('data', (c) => {
       size += c.length;
-      if (size > limit) { reject(new Error('Request body too large')); req.destroy(); }
-      else chunks.push(c);
+      if (size <= limit) chunks.push(c); // past the limit: keep reading, but discard
     });
     req.on('end', () => {
+      if (size > limit) return reject(new Error('Request body too large'));
       try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); }
       catch { reject(new Error('Invalid JSON body')); }
     });
@@ -1027,18 +1086,29 @@ function sendJson(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
+// The request handler: Vercel calls it through api/index.js; npm start serves it locally.
 // Timing log for data requests: total time and number of Lark calls.
-const server = http.createServer((req, res) => {
+function handler(req, res) {
+  // Vercel sends every /api/… address to api/index.js with the original path in __path
+  // (see vercel.json). Put the address back as it was asked for.
+  if (req.url.includes('__path=')) {
+    const u = new URL(req.url, 'http://x');
+    const p = u.searchParams.get('__path');
+    u.searchParams.delete('__path');
+    if (u.pathname === '/api/index' || u.pathname === '/api') u.pathname = '/api/' + p.replace(/^\/+/, '');
+    req.url = u.pathname + u.search;
+  }
   const stats = { calls: 0, slowest: 0, start: Date.now() };
   if (req.url.startsWith('/api/leave/')) {
     res.on('finish', () => console.log(`${req.method} ${req.url.split('?')[0]} ${res.statusCode} ${Date.now() - stats.start}ms, ${stats.calls} Lark calls` +
       (stats.calls ? ` (slowest ${stats.slowest}ms)` : '')));
   }
   return callStats.run(stats, () => handle(req, res));
-});
+}
+module.exports = handler;
 
 async function handle(req, res) {
-  const url = new URL(req.url, `http://${req.headers.host}`);
+  const url = new URL(req.url, 'http://local');
 
   if (url.pathname === '/api/session') {
     const session = getSession(req);
@@ -1061,12 +1131,13 @@ async function handle(req, res) {
       console.log(`Signed in: ${user.open_id} (scopes: ${scope})`);
       const s0 = { token, expiresAt, openId: user.open_id, name: user.name || user.en_name || user.open_id };
       // Warm the field-name caches now, so the first page after sign-in doesn't wait for them.
-      Promise.all([listLeaveFields(token), resolveEmployeeFields(token), resolveEntitlementFields(token),
+      waitUntil(Promise.all([listLeaveFields(token), resolveEmployeeFields(token), resolveEntitlementFields(token),
         resolveTableFields(token, HOLIDAYS_TABLE_ID, HF, LEAVE_CFG.holidayFields, 'Public Holidays')])
         // Warm the team (both calendars need it) and my entitlements (their validity sets how
         // far back my requests are read).
-        .then(() => Promise.all([teamEmployees(s0), loadMyEntitlements(token, user.open_id)]))
-        .catch((e) => console.error('Prefetch:', e.message));
+        .then(() => Promise.all([teamEmployees(s0), loadMyEntitlements(token, user.open_id)
+          .then((ents) => knownValidity.set(user.open_id, longestValidityOf(ents)))]))
+        .catch((e) => console.error('Prefetch:', e.message)));
       res.setHeader('Set-Cookie', sessionCookie(req, s0));
       // The token only travels inside the encrypted cookie; the page gets just the name.
       return sendJson(res, 200, { name: user.name || user.en_name || '' });
@@ -1108,14 +1179,17 @@ async function handle(req, res) {
         return sendJson(res, 200, await leaveState(session));
       }
       if (req.method !== 'POST') return sendJson(res, 405, { error: 'Method not allowed' });
-      // Submit can carry one attachment (20 MB, base64-encoded in the JSON).
-      const body = await readJsonBody(req, url.pathname === '/api/leave/submit' ? 28 * 1024 * 1024 : undefined);
+      // Submit can carry one attachment (3 MB, base64-encoded in the JSON).
+      const body = await readJsonBody(req, url.pathname === '/api/leave/submit' ? 4.5 * 1000 * 1000 : undefined);
       if (url.pathname === '/api/leave/check') return sendJson(res, 200, await leaveCheck(session, body));
       const handler = { '/api/leave/submit': leaveSubmit, '/api/leave/action': leaveAction }[url.pathname];
       if (!handler) return sendJson(res, 404, { error: 'Not found' });
       const out = await handler(session, body);
       return sendJson(res, out.status, out.body);
     } catch (err) {
+      if (err.message === 'Request body too large') {
+        return sendJson(res, 413, { error: 'The request is too large. Attachments can be up to 3 MB.' });
+      }
       console.error(err);
       return sendJson(res, 500, { error: err.message });
     }
@@ -1144,6 +1218,7 @@ async function handle(req, res) {
   res.end('Not found');
 }
 
-server.listen(PORT, () => {
-  console.log(`Server running at http://localhost:${PORT}/`);
-});
+// Local run (npm start): serve the pages and the API on a port.
+if (require.main === module) {
+  http.createServer(handler).listen(PORT, () => console.log(`Listening on port ${PORT}`));
+}

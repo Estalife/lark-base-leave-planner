@@ -77,7 +77,7 @@
           <p class="total" id="totalDays"><span class="hint">Pick dates on the calendar: click the first day, then the last.</span></p>
           <label>Remarks (optional) <input type="text" name="reason" maxlength="500"></label>
           <label>Attachment (optional) <input type="file" name="attachment" id="attachment"></label>
-          <p class="hint attach-note">Only one file can be attached, up to 20 MB. If you need to send several, combine them into one file (for example, a single PDF) first.</p>
+          <p class="hint attach-note">Only one file can be attached, up to 3 MB. If you need to send several, combine them into one file (for example, a single PDF) first.</p>
           <p class="error" id="attachError" hidden></p>
           <div class="buttons">
             <button type="button" id="checkBtn">Check</button>
@@ -390,11 +390,11 @@
       showResult(v);
     }
 
-    const MAX_ATTACHMENT = 20 * 1024 * 1024;
+    const MAX_ATTACHMENT = 3 * 1024 * 1024;
     function attachmentProblem() {
       const file = $('attachment').files[0];
       if (!file) return '';
-      if (file.size > MAX_ATTACHMENT) return `${file.name} is larger than 20 MB. Choose a smaller file.`;
+      if (file.size > MAX_ATTACHMENT) return `${file.name} is larger than 3 MB. Choose a smaller file.`;
       if (!file.size) return `${file.name} is empty.`;
       return '';
     }
