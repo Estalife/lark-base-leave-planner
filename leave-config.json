@@ -1,0 +1,64 @@
+{
+  "_comment": "Leave rules. Entitlements come from the Lark Base Leave entitlements table and public holidays from the Public Holidays table. There are no notice or booking-window limits.",
+  "timezone": "Asia/Singapore",
+  "_holidayFields": "Field names in the Public Holidays table (LARK_BASE_PUBLIC_HOLIDAYS_TABLE_ID). label (PH_ID, which names the country too) is shown in the app; title is the fallback when label is empty. End date is optional; a blank end means a one-day holiday.",
+  "holidayFields": {
+    "label": "PH_ID",
+    "title": "Title",
+    "startDate": "Start date",
+    "endDate": "End date"
+  },
+  "_fields": "Field names in the Leave requests table. Matched ignoring capitalisation and spacing; the app reads and writes the Base's own spelling. reason = the applicant's remarks (Application remarks); remarks = approver's notes on the application; cancelReason = the applicant's cancellation reason; cancelDecision = approver's notes on the cancellation.",
+  "fields": {
+    "applicant": "Applicant",
+    "leaveType": "Leave type",
+    "startDate": "Start date",
+    "endDate": "End date",
+    "startHalf": "Start AM/PM",
+    "endHalf": "End AM/PM",
+    "status": "Status",
+    "reason": "Application remarks",
+    "approvedAt": "Approved at",
+    "remarks": "Application approval/rejection remarks",
+    "cancelReason": "Cancellation remarks",
+    "cancelDecision": "Cancellation approval/rejection remarks",
+    "attachment": "Application attachment"
+  },
+  "_statuses": "Status option names in the Leave requests table. Matched ignoring capitalisation; the app writes the Base's own spelling. Optional ones (Withdrawn, Returned, Taken) switch on when the option exists.",
+  "statuses": {
+    "pending": "Pending approval",
+    "approved": "Approved",
+    "rejected": "Rejected",
+    "cancelled": "Cancelled",
+    "withdrawn": "Withdrawn",
+    "cancellationPending": "Pending cancellation",
+    "returned": "Returned",
+    "taken": "Taken"
+  },
+  "employeeFields": {
+    "user": "Lark user",
+    "approvers": "Approvers",
+    "joinedDate": "Joined Date"
+  },
+  "entitlementFields": {
+    "employee": "Employee",
+    "leaveType": "Leave type",
+    "workYear": "Work Year",
+    "annualEntitlement": "Annual Entitlement",
+    "startDate": "Start Date",
+    "endDate": "End Date",
+    "proratedEntitlement": "Pro-rated Entitlement",
+    "accrualDenominator": "Accrual Denominator",
+    "validityMonths": "Validity (months)"
+  },
+  "_entitlementRules": "Each allocation stays in effect for the Validity (months) on its Leave entitlements row, counted from its allocation date; allocationValidityMonths is used only when that cell is blank. Leave days are counted as calendar days (same as the Base's Days formula) and are taken from the earliest-expiring allocation in effect on each day. Requests in consumingStatuses use entitlement; pendingStatuses are shown as pending only. A leave type is checked against entitlements only for employees who have a Leave entitlements row for it.",
+  "allocationValidityMonths": 12,
+  "consumingStatuses": [
+    "Approved",
+    "Pending cancellation",
+    "Taken"
+  ],
+  "pendingStatuses": [
+    "Pending approval"
+  ]
+}

@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Leave balance</title>
+  <link rel="stylesheet" href="/app.css">
+  <style>
+    .type-block { margin-bottom: 28px; }
+    .type-block h2 { margin: 24px 0 10px; }
+    .cards.four { grid-template-columns: repeat(4, 1fr); }
+    .cards.two { grid-template-columns: repeat(2, 1fr); max-width: 50%; }
+    .statuses { margin-top: 6px; display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 12px; }
+    .statuses .status { font-size: 11px; }
+    button.card { text-align: left; background: #fff; font: inherit; cursor: pointer; width: 100%; }
+    button.card:hover { border-color: var(--accent); }
+    button.card .chev { float: right; color: var(--accent); font-size: 13px; transition: transform .15s; }
+    button.card[aria-expanded="true"] { border-color: var(--accent); background: #f5f8ff; }
+    button.card[aria-expanded="true"] .chev { transform: rotate(180deg); }
+    .card .sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+    .breakdown { margin-top: 10px; border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; }
+    .breakdown tfoot td { font-weight: 600; border-bottom: none; }
+    .used0 { color: var(--muted); }
+    @media (max-width: 900px) { .cards.four { grid-template-columns: repeat(2, 1fr); } .cards.two { max-width: none; } }
+    @media (max-width: 560px) { .cards.four, .cards.two { grid-template-columns: 1fr; } }
+  </style>
+  <script src="/app.js"></script>
+</head>
+<body>
+  <h1>Leave balance</h1>
+  <p id="status" class="muted">Loading from Lark Base…</p>
+
+  <main id="app" hidden>
+    <p class="muted" id="hello"></p>
+    <div id="types"></div>
+    <p class="muted" id="rulesNote"></p>
+    <p><a href="/apply">Apply for leave →</a></p>
+
+    <h2>My requests</h2>
+    <div id="mine"></div>
+
+
+    <p class="muted" id="missing"></p>
+  </main>
+
+  <script>
+    // Application and cancellation notes, oldest first (each line starts with its date).
+    const history = (r) => [r.remarks, r.cancelReason, r.cancelDecision].filter(Boolean).join('\n').split('\n').sort().join('\n');
+    const LABELS = {
+      withdraw: 'Cancel', resubmit: 'Edit & resubmit', request_cancel: 'Request cancellation',
+      approve: 'Approve', reject: 'Reject', return: 'Return for changes',
+      approve_cancel: 'Approve cancellation', reject_cancel: 'Reject cancellation',
+    };
+    let state;
+    let bal;
+    const open = new Set(); // expanded panels, keyed "<leave type>|applicable" or "<leave type>|planned"
+    const monthLabel = (d) => new Date(d + 'T00:00:00').toLocaleDateString('en-SG', { month: 'short', year: 'numeric' });
+
+    function renderBalances() {
+      const year = bal.today.slice(0, 4);
+      $('types').innerHTML = bal.types.length ? bal.types.map((t, i) => {
+        const aKey = `${t.leaveType}|applicable`, pKey = `${t.leaveType}|planned`;
+        const aOpen = open.has(aKey), pOpen = open.has(pKey);
+        const pl = t.plannedLeaves;
+        const applicableCard = `
+            <button type="button" class="card main" data-toggle="${esc(aKey)}" aria-expanded="${aOpen}" aria-controls="bd_${i}">
+              <span class="chev">${aOpen ? 'Hide' : 'Show'} ▾</span>
+              <div class="label">Applicable Leave Balance</div>
+              <div class="num">${n2(t.applicable)}</div>
+              <div class="sub">Left to apply for: in effect, not taken, booked or pending</div>
+            </button>`;
+        const utilisedCard = `
+            <div class="card"><div class="label">Utilized Leaves (${year})</div><div class="num">${n2(t.utilisedThisYear)}</div>
+              <div class="sub">Leave days taken up to today</div></div>`;
+        const plannedCard = `
+            ${pl.requests.length ? `<button type="button" class="card" data-toggle="${esc(pKey)}" aria-expanded="${pOpen}" aria-controls="pl_${i}">` : '<div class="card">'}
+              ${pl.requests.length ? `<span class="chev">${pOpen ? 'Hide' : 'Show'} ▾</span>` : ''}
+              <div class="label">Planned Leaves</div>
+              <div class="num">${n2(pl.total)}</div>
+              ${pl.byStatus.length
+                ? `<div class="statuses">${pl.byStatus.map((x) => `<span><span class="status ${esc(x.status)}">${esc(x.status)}</span> ${n2(x.days)}</span>`).join('')}</div>`
+                : '<div class="sub">Nothing booked after today</div>'}
+            ${pl.requests.length ? '</button>' : '</div>'}`;
+        const outstandingCard = `
+            <div class="card"><div class="label">Outstanding Allocation (${year})</div><div class="num">${n2(t.outstanding)}</div>
+              <div class="sub">Still to be allocated this year</div></div>`;
+        return `<section class="type-block">
+          <h2>${esc(t.leaveType)}</h2>
+          ${t.hasEntitlement
+            ? `<div class="cards four">${applicableCard}${utilisedCard}${plannedCard}${outstandingCard}</div>
+               <div class="breakdown" id="bd_${i}" ${aOpen ? '' : 'hidden'}>${breakdownTable(t)}</div>`
+            : `<div class="cards two">${utilisedCard}${plannedCard}</div>
+               <p class="muted">No entitlement recorded for this leave type.</p>`}
+          <div class="breakdown" id="pl_${i}" ${pOpen ? '' : 'hidden'}>${plannedTable(pl)}</div>
+        </section>`;
+      }).join('') : '<p class="muted">No entitlements or leave recorded for you yet.</p>';
+      $('rulesNote').textContent = `Each allocation stays in effect for the number of months set on its entitlement, from the date it's allocated (see "In effect until"). ` +
+        `Approved and pending leave is deducted as soon as it's applied for, from the allocation that expires first among those in effect on each leave day; ` +
+        `cancelled or rejected leave is given back. Leave counts as utilized once it's approved and its date arrives. Planned leave is leave dated after today, approved or pending.`;
+    }
+
+    function plannedTable(pl) {
+      if (!pl.requests.length) return '';
+      return `<table><thead><tr><th>Dates</th><th class="num">Days planned</th><th>Status</th></tr></thead><tbody>
+        ${pl.requests.map((r) => `<tr><td>${esc(range(r))}</td><td class="num">${n2(r.days)}</td>
+          <td><span class="status ${esc(r.status)}">${esc(r.status)}</span></td></tr>`).join('')}
+        </tbody>
+        <tfoot><tr><td>Total</td><td class="num">${n2(pl.total)}</td><td>${pl.byStatus.map((x) => `${esc(x.status)} ${n2(x.days)}`).join(' · ')}</td></tr></tfoot></table>`;
+    }
+
+    function breakdownTable(t) {
+      if (!t.breakdown.length) return '<p class="muted">No allocations in effect today.</p>';
+      const rows = t.breakdown.map((b) => `<tr>
+        <td>${esc(monthLabel(b.allocated))}${b.allocated.slice(8) !== '01' ? ` <span class="muted">(from ${esc(fmtDate(b.allocated))})</span>` : ''}</td>
+        <td class="num">${n2(b.amount)}</td>
+        <td class="num ${b.used > 1e-9 ? '' : 'used0'}">${n2(b.used)}</td>
+        <td class="num ${b.booked > 1e-9 ? '' : 'used0'}">${n2(b.booked)}</td>
+        <td class="num ${b.pending > 1e-9 ? '' : 'used0'}">${n2(b.pending)}</td>
+        <td class="num"><b>${n2(b.remaining)}</b></td>
+        <td>${esc(fmtDate(addDaysStr(b.expires, -1)))}</td>
+      </tr>`).join('');
+      const sum = (k) => t.breakdown.reduce((s, b) => s + b[k], 0);
+      return `<table><thead><tr><th>Allocation month</th><th class="num">Allocated</th><th class="num">Taken</th><th class="num">Booked ahead</th><th class="num">Pending</th><th class="num">Remaining</th><th>In effect until</th></tr></thead>
+        <tbody>${rows}</tbody>
+        <tfoot><tr><td>Total</td><td class="num">${n2(sum('amount'))}</td><td class="num">${n2(sum('used'))}</td><td class="num">${n2(sum('booked'))}</td><td class="num">${n2(sum('pending'))}</td><td class="num">${n2(sum('remaining'))}</td><td></td></tr></tfoot></table>`;
+    }
+    const addDaysStr = (s, n) => { const d = new Date(s + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+
+    document.addEventListener('click', (e) => {
+      const card = e.target.closest('button[data-toggle]');
+      if (!card) return;
+      const t = card.dataset.toggle;
+      open.has(t) ? open.delete(t) : open.add(t);
+      renderBalances();
+    });
+
+    function render() {
+      const s = state;
+      $('hello').textContent = `Today is ${fmtDate(s.today)}. Calculated from your entitlements and requests in Lark Base.`;
+      renderBalances();
+
+      $('mine').innerHTML = s.myRequests.length ? `
+        <table><thead><tr><th>Type</th><th>Dates</th><th class="num">Days</th><th>Status</th><th>Notes</th><th></th></tr></thead><tbody>
+        ${s.myRequests.map((r) => `<tr>
+          <td>${esc(r.leaveType)}</td><td>${esc(range(r))}</td><td class="num">${n2(r.days)}</td>
+          <td><span class="status ${esc(r.displayStatus)}">${esc(r.displayStatus)}</span></td>
+          <td>${history(r) ? `<details><summary>History</summary><div class="muted" style="white-space:pre-wrap">${esc(history(r))}</div></details>` : esc(r.reason)}</td>
+          <td><div class="row-actions">${r.actions.map((a) => a === 'resubmit'
+            ? `<a href="/apply?edit=${encodeURIComponent(r.id)}">${LABELS[a]}</a>`
+            : a === 'withdraw' || a === 'request_cancel'
+            ? `<a href="/apply?leave=${encodeURIComponent(r.id)}">${LABELS[a]}</a>`
+            : `<button data-act="${a}" data-id="${r.id}">${LABELS[a]}</button>`).join('')}</div></td>
+        </tr>`).join('')}</tbody></table>` : '<p class="muted">No requests yet. <a href="/apply">Apply for leave</a>.</p>';
+
+      $('missing').textContent = s.missingStatuses.length
+        ? `Not available until these options are added to the Status field in the Base: ${s.missingStatuses.join(', ')}.`
+        : '';
+    }
+
+    async function act(id, action) {
+      const confirmText = { withdraw: 'Cancel this leave? It hasn\'t been approved yet, so it is cancelled straight away.', request_cancel: 'Ask your manager to cancel this approved leave?' }[action];
+      if (confirmText && !confirm(confirmText)) return;
+      const remarks = $('rm_' + id)?.value || '';
+      const { ok, data } = await api('/api/leave/action', { recordId: id, action, remarks });
+      if (!ok) return alert(data.error);
+      await refresh();
+    }
+    document.addEventListener('click', (e) => {
+      const b = e.target.closest('button[data-act]');
+      if (b) { b.disabled = true; act(b.dataset.id, b.dataset.act).finally(() => { b.disabled = false; }); }
+    });
+
+    async function refresh() {
+      try {
+        const [st, b] = await Promise.all([loadState(), api('/api/leave/balance')]);
+        if (!b.ok) throw new Error(b.data.error);
+        state = st;
+        bal = b.data;
+      } catch (err) {
+        return pageError(err.message);
+      }
+      $('status').hidden = true;
+      $('app').hidden = false;
+      render();
+    }
+
+    (async () => {
+      // Session (for the nav) and page data load together.
+      const [session] = await Promise.all([api('/api/session'), refresh()]);
+      renderNav(session.data);
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,264 @@
+// Entitlement-based balances: allocation schedule per entitlement row, effective
+// periods per allocation, and earliest-expiring-first consumption of utilised leave.
+// Pure functions: no I/O.
+//
+// Dates are 'YYYY-MM-DD' strings. Amounts are days.
+
+const EPS = 1e-9;
+
+const parse = (s) => { const [y, m, d] = s.split('-').map(Number); return new Date(Date.UTC(y, m - 1, d)); };
+const fmt = (dt) => dt.toISOString().slice(0, 10);
+const addDays = (s, n) => { const d = parse(s); d.setUTCDate(d.getUTCDate() + n); return fmt(d); };
+const daysBetween = (a, b) => Math.round((parse(b) - parse(a)) / 86400000); // b - a
+function addMonths(s, n) {
+  const d = parse(s);
+  const day = d.getUTCDate();
+  d.setUTCDate(1);
+  d.setUTCMonth(d.getUTCMonth() + n);
+  const last = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate();
+  d.setUTCDate(Math.min(day, last));
+  return fmt(d);
+}
+const ymd = (y, m, d) => fmt(new Date(Date.UTC(y, m - 1, d)));
+
+// ---------- allocation schedule ----------
+// ent: { workYear, start, end, annual, prorated, denominator }
+// Periods: 12/denominator months each, starting Jan 1. The first period an employee
+// is active in is pro-rated by days; the final allocation tops up to `prorated`
+// (the Base rounds the pro-rated entitlement up to 0.1).
+// Returns [{ date, amount }] in date order.
+function allocationSchedule(ent) {
+  const { workYear: y, start, end, annual, prorated, denominator: D } = ent;
+  if (!start || !end || start > end || !(D > 0) || 12 % D !== 0 || !(prorated > 0)) return [];
+  const per = annual / D;
+  const len = 12 / D;
+  const out = [];
+  for (let p = 0; p < D; p++) {
+    const pStart = ymd(y, 1 + p * len, 1);
+    const pEnd = addDays(ymd(y, 1 + (p + 1) * len, 1), -1);
+    if (pEnd < start || pStart > end) continue;
+    if (start > pStart) {
+      // Joined mid-period: allocate on the start date, pro-rated by days remaining.
+      const frac = (daysBetween(start, pEnd) + 1) / (daysBetween(pStart, pEnd) + 1);
+      out.push({ date: start, amount: per * frac });
+    } else {
+      out.push({ date: pStart, amount: per });
+    }
+  }
+  if (!out.length) return out;
+  // Final allocation tops up (or trims) so the total equals the pro-rated entitlement.
+  const before = out.slice(0, -1).reduce((t, a) => t + a.amount, 0);
+  out[out.length - 1].amount = Math.max(0, prorated - before);
+  return out;
+}
+
+// ---------- leave days ----------
+// Every calendar day from start to end (matching the Base's Days formula), or working
+// days only when isWorkingDay is given. startHalf 'PM' = first day afternoon only;
+// endHalf 'AM' = last day morning only.
+function leaveDays(r, isWorkingDay) {
+  const out = [];
+  if (!r.start || !r.end || r.end < r.start) return out;
+  for (let d = r.start; d <= r.end; d = addDays(d, 1)) {
+    if (isWorkingDay && !isWorkingDay(d)) continue;
+    const am = !(d === r.start && r.startHalf === 'PM');
+    const pm = !(d === r.end && r.endHalf === 'AM');
+    const portion = (am ? 0.5 : 0) + (pm ? 0.5 : 0);
+    if (portion > 0) out.push({ date: d, portion, am, pm });
+  }
+  return out;
+}
+
+// ---------- balances ----------
+// entitlements: this employee's rows for ONE leave type.
+// requests: this employee's requests for that leave type (normalized: start, end, halves, status).
+// opts: { today, validityMonths, consumingStatuses: [names], isWorkingDay }
+function leaveTypeBalance(entitlements, requests, opts) {
+  const { today, validityMonths, consumingStatuses } = opts;
+
+  // Allocations ("tranches") across all work years.
+  const tranches = [];
+  for (const ent of entitlements) {
+    for (const a of allocationSchedule(ent)) {
+      tranches.push({
+        workYear: ent.workYear, date: a.date, amount: a.amount,
+        expires: addMonths(a.date, ent.validityMonths || validityMonths), // first day it's no longer in effect
+        used: 0,     // taken: approved leave dated on or before today
+        booked: 0,   // approved leave dated after today
+        pending: 0,  // leave awaiting approval, any date
+
+      });
+    }
+  }
+  tranches.sort((a, b) => a.date.localeCompare(b.date));
+
+  // Approved leave consumes entitlement whatever its date: taken (on or before today)
+  // or booked (after today). Pending leave is set aside too, so the applicable balance is
+  // what's left to apply for (the same rule the request check uses).
+  const approvedDays = [];
+  const heldDays = []; // approved and pending, for deducting from allocations
+  let planned = 0;
+  let pending = 0;
+  for (const r of requests) {
+    const days = leaveDays(r, opts.isWorkingDay);
+    if (consumingStatuses.includes(r.status)) {
+      for (const d of days) {
+        approvedDays.push({ ...d });
+        heldDays.push({ ...d });
+        if (d.date > today) planned += d.portion;
+      }
+    } else if (opts.pendingStatuses?.includes(r.status)) {
+      for (const d of days) {
+        heldDays.push({ ...d, pending: true });
+        if (d.date > today) pending += d.portion;
+      }
+    }
+  }
+  approvedDays.sort((a, b) => a.date.localeCompare(b.date));
+  heldDays.sort((a, b) => a.date.localeCompare(b.date));
+  const utilisedDays = approvedDays.filter((d) => d.date <= today);
+
+  // In date order, each leave day uses the earliest-expiring allocation in effect on that day.
+  const left = (t) => t.amount - t.used - t.booked - t.pending;
+  let unfunded = 0;
+  const unfundedDays = [];
+  for (const d of heldDays) {
+    let need = d.portion;
+    const usable = tranches
+      .filter((t) => t.date <= d.date && d.date < t.expires && left(t) > EPS)
+      .sort((a, b) => a.expires.localeCompare(b.expires) || a.date.localeCompare(b.date));
+    for (const t of usable) {
+      const take = Math.min(need, left(t));
+      if (d.pending) t.pending += take; else if (d.date <= today) t.used += take; else t.booked += take;
+      need -= take;
+      if (need <= EPS) break;
+    }
+    if (need > EPS && !d.pending) {
+      unfunded += need;
+      unfundedDays.push({ date: d.date, amount: need });
+    }
+  }
+
+  const year = today.slice(0, 4);
+  const inEffect = tranches.filter((t) => t.date <= today && today < t.expires);
+  const applicable = inEffect.reduce((s, t) => s + left(t), 0);
+  const utilisedThisYear = utilisedDays.filter((d) => d.date.slice(0, 4) === year).reduce((s, d) => s + d.portion, 0);
+  const outstanding = tranches
+    .filter((t) => String(t.workYear) === year && t.date > today)
+    .reduce((s, t) => s + t.amount, 0);
+
+  return {
+    applicable,
+    utilisedThisYear,
+    outstanding,
+    planned,
+    pending,
+    unfunded,
+    unfundedDays,
+    breakdown: inEffect.map((t) => ({
+      workYear: t.workYear, allocated: t.date, amount: t.amount, used: t.used, booked: t.booked, pending: t.pending,
+      remaining: left(t), expires: t.expires,
+    })),
+    tranches,
+  };
+}
+
+// ---------- request validation ----------
+function buildTranches(entitlements, validityMonths) {
+  const out = [];
+  for (const ent of entitlements) {
+    for (const a of allocationSchedule(ent)) {
+      out.push({ workYear: ent.workYear, date: a.date, amount: a.amount, expires: addMonths(a.date, ent.validityMonths || validityMonths), spent: 0 });
+    }
+  }
+  return out.sort((a, b) => a.date.localeCompare(b.date));
+}
+
+// Run `existing` days through the allocations first (date order), then `added` days.
+// Each added day reports what was available on that day after existing leave and the
+// earlier added days. Used for display; it matches the balance page's figures.
+function availability(tranches, existing, added) {
+  const ts = tranches.map((t) => ({ ...t, spent: 0 }));
+  const left = (t) => t.amount - t.spent;
+  const take = (d) => {
+    const inEffect = ts.filter((t) => t.date <= d.date && d.date < t.expires);
+    const available = inEffect.reduce((s, t) => s + left(t), 0);
+    let need = d.portion;
+    const from = [];
+    for (const t of inEffect.filter((t) => left(t) > EPS).sort((a, b) => a.expires.localeCompare(b.expires) || a.date.localeCompare(b.date))) {
+      const x = Math.min(need, left(t));
+      t.spent += x;
+      need -= x;
+      from.push({ allocated: t.date, amount: x, expires: t.expires });
+      if (need <= EPS) break;
+    }
+    return { available, covered: d.portion - Math.max(0, need), from };
+  };
+  [...existing].sort((a, b) => a.date.localeCompare(b.date)).forEach(take);
+  return [...added].sort((a, b) => a.date.localeCompare(b.date)).map((d) => {
+    const r = take(d);
+    return { date: d.date, portion: d.portion, half: d.am && d.pm ? '' : d.am ? 'AM' : 'PM',
+      available: r.available, after: r.available - d.portion, ok: r.covered >= d.portion - EPS, from: r.from };
+  });
+}
+
+// req: { leaveType, start, end, startHalf, endHalf }
+// ctx: { today, entitlements (this employee, all types), requests (this employee, normalized),
+//        excludeId, leaveTypes, reservingStatuses, validityMonths }
+// A leave type is checked against entitlements when the employee has at least one
+// Leave entitlements row for it; types without rows (e.g. unpaid) aren't limited.
+// No notice or booking-window limits: leave can be booked ahead or after the fact.
+function validateRequest(req, ctx, { skipSuggestion } = {}) {
+  const errors = [];
+  const add = (rule, msg) => errors.push({ rule, msg });
+  const empty = { ok: false, errors, days: [], total: 0, perDay: [] };
+
+  if (!req.leaveType) add('form', 'Choose a leave type.');
+  else if (ctx.leaveTypes && !ctx.leaveTypes.includes(req.leaveType)) add('form', `Unknown leave type "${req.leaveType}".`);
+  const isDate = (x) => typeof x === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(x);
+  if (!isDate(req.start) || !isDate(req.end)) { add('form', 'Choose a start and end date.'); return empty; }
+  if (req.end < req.start) { add('form', 'End date is before start date.'); return empty; }
+
+  const days = leaveDays(req);
+  const total = days.reduce((t, d) => t + d.portion, 0);
+  if (total === 0) add('form', 'That selection covers no leave time.');
+
+  // Own overlap (any leave type), exact to the half day.
+  const active = ctx.requests.filter((r) => r.id !== ctx.excludeId && ctx.reservingStatuses.includes(r.status));
+  const mine = new Map(days.map((d) => [d.date, d]));
+  for (const r of active) {
+    const clash = leaveDays(r).filter((d) => { const m = mine.get(d.date); return m && ((m.am && d.am) || (m.pm && d.pm)); });
+    if (clash.length) add('overlap', `Overlaps your ${r.status.toLowerCase()} ${r.leaveType || 'leave'} on ${clash.map((d) => d.date).join(', ')}.`);
+  }
+
+  // Entitlement: existing approved and pending leave keeps the allocations it was given
+  // (same as the balance page); each new day must be covered by what's left in effect
+  // on that day. To use leave set aside for booked leave, cancel that leave first.
+  let perDay = [];
+  const checked = ctx.entitlements.some((e) => e.leaveType === req.leaveType);
+  if (checked && days.length) {
+    const tranches = buildTranches(ctx.entitlements.filter((e) => e.leaveType === req.leaveType), ctx.validityMonths);
+    const existing = active.filter((r) => r.leaveType === req.leaveType).flatMap((r) => leaveDays(r));
+    perDay = availability(tranches, existing, days);
+    const short = perDay.filter((p) => !p.ok);
+    if (!tranches.length) add('balance', `You have no ${req.leaveType} entitlement recorded.`);
+    else if (short.length) add('balance', `Not enough ${req.leaveType} on ${short.map((p) => p.date).join(', ')}.`);
+  }
+
+  const result = { ok: errors.length === 0, errors, days, total, checked, perDay };
+
+  // Earliest later dates (same length and halves) that pass every check.
+  if (!result.ok && !skipSuggestion && days.length && errors.every((e) => e.rule === 'balance' || e.rule === 'overlap')) {
+    const span = Math.round((parse(req.end) - parse(req.start)) / 86400000);
+    const searchEnd = addMonths(req.start, 12);
+    for (let start = addDays(req.start, 1); start <= searchEnd; start = addDays(start, 1)) {
+      const cand = { ...req, start, end: addDays(start, span) };
+      if (validateRequest(cand, ctx, { skipSuggestion: true }).ok) { result.suggestion = { start: cand.start, end: cand.end }; break; }
+    }
+  }
+  return result;
+}
+
+const isDate = (x) => typeof x === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(x) && fmt(parse(x)) === x;
+
+module.exports = { allocationSchedule, leaveDays, leaveTypeBalance, validateRequest, addMonths, addDays, isDate };

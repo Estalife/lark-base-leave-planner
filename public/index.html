@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Leave</title>
+  <link rel="stylesheet" href="/app.css">
+  <!-- Lark JSSDK: provides window.h5sdk and window.tt inside the Lark client -->
+  <script src="https://lf1-cdn-tos.bytegoofy.com/goofy/lark/op/h5-js-sdk-1.5.26.js"></script>
+  <script src="/app.js"></script>
+</head>
+<body>
+  <h1>Leave</h1>
+  <p id="status" class="muted">Signing you in through Lark…</p>
+
+  <script>
+    // Sign-in hub. This is the only page that talks to the Lark JSSDK, because
+    // requestAccess only works on URLs registered as redirect URLs (here: "/").
+    const params = new URLSearchParams(location.search);
+    const rawNext = params.get('next') || '';
+    // Only same-site paths, never "//other-host".
+    const next = /^\/(?!\/)/.test(rawNext) && rawNext !== '/' ? rawNext : '/balance';
+    const fail = pageError;
+
+    async function signIn(code) {
+      const { ok, data } = await api('/api/user?code=' + encodeURIComponent(code));
+      if (!ok) return fail('Could not sign in: ' + data.error);
+      location.replace(next);
+    }
+    function callRequestAuthCode(appId) {
+      window.tt.requestAuthCode({
+        appId,
+        success: (res) => signIn(res.code),
+        fail: (err) => fail('requestAuthCode failed: ' + JSON.stringify(err)),
+      });
+    }
+    function requestCode(appId) {
+      if (window.tt.requestAccess) {
+        window.tt.requestAccess({
+          appID: appId,
+          scopeList: ['base:record:retrieve', 'base:record:create', 'base:record:update', 'base:field:read', 'bitable:app'],
+          success: (res) => signIn(res.code),
+          fail: (err) => {
+            if (err.errno === 103) callRequestAuthCode(appId); // client too old for requestAccess
+            else fail('Authorization failed: ' + JSON.stringify(err));
+          },
+        });
+      } else {
+        callRequestAuthCode(appId);
+      }
+    }
+    (async () => {
+      // Session still valid? Go straight to the page.
+      const existing = await api('/api/session');
+      if (existing.ok) return location.replace(next);
+      const { appId } = (await api('/api/config')).data;
+      if (!appId) return fail('Server is missing LARK_APP_ID. Set it in .env and restart.');
+      if (!window.h5sdk || !window.tt) return fail('Open this app from the Lark client to sign in.');
+      window.h5sdk.error((err) => fail('Lark JSSDK error: ' + JSON.stringify(err)));
+      window.h5sdk.ready(() => requestCode(appId));
+    })();
+  </script>
+</body>
+</html>

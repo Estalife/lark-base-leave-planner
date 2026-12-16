@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Leave approvals</title>
+  <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/calendar.css">
+  <script src="/app.js"></script>
+  <script src="/calendar.js"></script>
+  <style>
+    body { max-width: 1240px; }
+    .layout { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 20px; align-items: start; }
+    @media (max-width: 900px) { .layout { grid-template-columns: 1fr; } }
+    .side h2 { margin: 0 0 12px; }
+    .req { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin-bottom: 12px; cursor: pointer; }
+    .req:hover { border-color: #b9c6e8; }
+    .req.sel { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); cursor: default; }
+    .req .who { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+    .req .who b { font-size: 15px; }
+    .kind { font-size: 11px; padding: 2px 8px; border-radius: 10px; white-space: nowrap; background: #fff3dc; color: #8a5a00; }
+    .kind.cancellation { background: #fde8e8; color: var(--bad); }
+    .req .what { font-size: 13px; margin: 4px 0 8px; }
+    .req dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; margin: 0 0 10px; font-size: 13px; }
+    .req dt { color: var(--muted); }
+    .req dd { margin: 0; white-space: pre-wrap; }
+    .req textarea { width: 100%; box-sizing: border-box; margin-bottom: 8px; }
+    .req .buttons { flex-wrap: wrap; }
+    .req .msg { margin: 8px 0 0; font-size: 13px; }
+    .notice { font-size: 14px; margin: 0 0 12px; }
+    .bar.selected { background: #fff3dc; border: 1px dashed #d49a2a; font-weight: 600; }
+    .hint { font-size: 12px; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <h1>Leave approvals</h1>
+  <p id="status" class="muted">Loading from Lark Base…</p>
+
+  <main id="app" hidden>
+    <div class="layout">
+      <section>
+        <div id="calendar"></div>
+        <p class="hint">Your team's approved leave, and every request waiting for you (dashed). Click a waiting request to select it.</p>
+      </section>
+      <aside class="side">
+        <h2>Waiting for you <span class="muted" id="count"></span></h2>
+        <p class="notice" id="notice" hidden></p>
+        <div id="queue"></div>
+      </aside>
+    </div>
+  </main>
+
+  <script>
+    let data;              // /api/leave/approvals
+    let selectedId = null;
+
+    const LABELS = {
+      approve: 'Approve', reject: 'Reject', return: 'Return for changes',
+      approve_cancel: 'Approve cancellation', reject_cancel: 'Reject cancellation',
+    };
+    const NEEDS_REMARKS = ['reject', 'return'];
+    const selected = () => data.queue.find((r) => r.id === selectedId);
+
+    const cal = new LeaveCalendar($('calendar'), {
+      selectable: false,
+      legend: [
+        { label: 'Team, approved', style: 'background:#e8ecf3;border:1px solid #c9d1de' },
+        { label: 'Waiting for you', style: 'border:1px dashed #c9d1de' },
+        { label: 'Selected', style: 'background:#fff3dc;border:1px dashed #d49a2a' },
+        { label: 'Public holiday', style: 'background:#fff7e6;border:1px solid #f0d9a8' },
+      ],
+      barLabel: (e) => e.waiting
+        ? `${e.name} · ${e.leaveType} (${e.kind === 'cancellation' ? 'cancellation' : 'requested'})`
+        : `${e.name}${e.leaveType ? ` · ${e.leaveType}` : ''}${e.status === 'Approved' ? '' : ` (${e.status.toLowerCase()})`}`,
+      barClass: (e) => [e.waiting ? 'pending' : '', e.mine ? 'mine' : '', e.id === selectedId ? 'selected' : '',
+        e.status === 'Pending cancellation' ? 'cancelling' : ''].join(' '),
+      barId: (e) => (e.waiting ? e.id : null), // waiting requests are clickable: select them
+      dayClass: (d) => { const r = selected(); return r && d >= r.start && d <= r.end ? 'sel' : ''; },
+      onBar: (id) => { select(id); document.querySelector(`.req[data-id="${CSS.escape(id)}"]`)?.scrollIntoView({ block: 'nearest' }); },
+      onMonth: (m) => teamLeave.show(m),
+    });
+    // Team's approved leave, one month at a time.
+    const teamLeave = LeaveCalendar.pager(cal,
+      async ({ from, to }, { fresh }) => {
+        const res = await api(`/api/leave/calendar?from=${from}&to=${to}${fresh ? '&fresh=1' : ''}`);
+        if (!res.ok) throw new Error(res.data.error || 'Could not load team leave');
+        return res.data; // { events, stale }
+      },
+      () => renderCalendar(),
+      (err) => pageError(err.message));
+
+    function renderCalendar() {
+      // Every request waiting for you, on top of the team's approved leave for this month.
+      // A cancellation request replaces its own approved bar.
+      const waiting = data.queue.map((r) => ({ ...r, waiting: true }));
+      const ids = new Set(waiting.map((r) => r.id));
+      const events = [...teamLeave.events(cal.month).filter((e) => !ids.has(e.id)), ...waiting];
+      cal.setData({ today: data.today, holidays: data.holidays, events });
+      cal.render();
+    }
+
+    function select(id) {
+      selectedId = id;
+      const r = selected();
+      if (r && !cal.inMonth(r.start)) cal.month = r.start.slice(0, 8) + '01';
+      renderCalendar();
+      renderQueue();
+    }
+
+    function fileSize(n) {
+      if (!n) return 'size unknown';
+      return n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(0)} KB` : `${(n / 1048576).toFixed(1)} MB`;
+    }
+
+    function requestCard(r) {
+      const isSel = r.id === selectedId;
+      const away = r.alsoAway.length
+        ? r.alsoAway.map((x) => `${esc(x.name)} (${esc(range(x))})`).join('<br>')
+        : '<span class="muted">Nobody else</span>';
+      return `<div class="req${isSel ? ' sel' : ''}" data-id="${esc(r.id)}">
+        <div class="who"><b>${esc(r.name)}</b>
+          <span class="kind ${r.kind}">${r.kind === 'cancellation' ? 'Cancellation request' : 'Leave application'}</span></div>
+        <div class="what">${esc(r.leaveType)} · ${esc(range(r))} · <b>${n2(r.days)}</b> day(s)</div>
+        <dl>
+          <dt>Applicant's remarks</dt><dd>${r.reason ? esc(r.reason) : '<span class="muted">None</span>'}</dd>
+          <dt>Attachment</dt><dd>${r.attachments?.length
+            ? r.attachments.map((a) => `<a href="${esc(a.href)}" target="_blank" rel="noopener">${esc(a.name)}</a> <span class="muted">(${esc(fileSize(a.size))})</span>`).join('<br>')
+            : '<span class="muted">None</span>'}</dd>
+          ${r.kind === 'cancellation' ? `<dt>Cancellation reason</dt><dd>${r.cancelReason ? esc(r.cancelReason) : '<span class="muted">None</span>'}</dd>` : ''}
+          ${r.applicationNotes ? `<dt>Approval notes</dt><dd>${esc(r.applicationNotes)}</dd>` : ''}
+          ${r.cancellationNotes ? `<dt>Earlier cancellation decisions</dt><dd>${esc(r.cancellationNotes)}</dd>` : ''}
+          <dt>Also away</dt><dd>${away}</dd>
+        </dl>
+        ${isSel ? `<form>
+          <textarea rows="2" maxlength="1000" placeholder="Your remarks (required to reject)"></textarea>
+          <div class="buttons">${r.actions.map((a) => `<button type="button" data-act="${a}" class="${a.startsWith('approve') ? 'primary' : ''}">${LABELS[a]}</button>`).join('')}</div>
+          <p class="msg error" hidden></p>
+        </form>` : '<span class="hint">Select to approve or reject</span>'}
+      </div>`;
+    }
+
+    function renderQueue() {
+      $('count').textContent = data.queue.length ? `(${data.queue.length})` : '';
+      $('queue').innerHTML = data.queue.length ? data.queue.map(requestCard).join('')
+        : '<p class="muted">Nothing waiting for your approval.</p>';
+    }
+
+    $('queue').addEventListener('click', async (e) => {
+      const card = e.target.closest('.req');
+      if (!card) return;
+      const btn = e.target.closest('button[data-act]');
+      if (!btn) { if (card.dataset.id !== selectedId) select(card.dataset.id); return; }
+      const action = btn.dataset.act;
+      const remarks = card.querySelector('textarea').value.trim();
+      const msg = card.querySelector('.msg');
+      if (NEEDS_REMARKS.includes(action) && !remarks) { msg.hidden = false; msg.textContent = 'Give your remarks to reject.'; return; }
+      card.querySelectorAll('button').forEach((b) => { b.disabled = true; });
+      const r = selected();
+      const { ok, data: out } = await api('/api/leave/action', { recordId: r.id, action, remarks });
+      if (!ok) {
+        msg.hidden = false; msg.textContent = out.error || 'Something went wrong.';
+        card.querySelectorAll('button').forEach((b) => { b.disabled = false; });
+        return;
+      }
+      const done = { approve: 'approved', reject: 'rejected', return: 'returned for changes',
+        approve_cancel: 'cancellation approved', reject_cancel: 'cancellation rejected' }[action];
+      selectedId = null;
+      teamLeave.clear();
+      await load();
+      $('notice').hidden = false;
+      $('notice').className = 'notice ok';
+      $('notice').textContent = `${r.name}'s ${r.leaveType.toLowerCase()} (${range(r)}): ${done}.`;
+    });
+
+    async function load() {
+      const res = await api('/api/leave/approvals');
+      if (!res.ok) return pageError(res.data.error || 'Could not load approvals');
+      data = res.data;
+      $('status').hidden = true;
+      $('app').hidden = false;
+      if (!selected()) selectedId = data.queue[0]?.id || null;
+      const r = selected();
+      if (r) cal.month = r.start.slice(0, 8) + '01';
+      renderCalendar();
+      renderQueue();
+      teamLeave.show(cal.month); // (re)load this month's team leave; cached months are reused
+    }
+
+    (async () => {
+      // Session (for the nav) and page data load together; both share one approver lookup.
+      const [session] = await Promise.all([api('/api/session'), load()]);
+      renderNav(session.data);
+    })();
+  </script>
+</body>
+</html>

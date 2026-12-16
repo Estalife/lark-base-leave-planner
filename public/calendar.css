@@ -1,0 +1,39 @@
+/* Month calendar with leave bars (calendar.js), shared by Apply leave and Approvals. */
+.cal-head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+.cal-head h2 { margin: 0 8px; font-size: 18px; min-width: 150px; }
+.cal-head .round { width: 32px; height: 32px; padding: 0; border-radius: 50%; }
+.legend { margin-left: auto; display: flex; gap: 12px; font-size: 12px; color: var(--muted); flex-wrap: wrap; }
+.legend i { display: inline-block; width: 18px; height: 10px; border-radius: 3px; vertical-align: middle; margin-right: 4px; }
+.cal { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; user-select: none; }
+.dow { display: grid; grid-template-columns: repeat(7, 1fr); background: #f7f8fa; border-bottom: 1px solid var(--line); }
+.dow div { padding: 6px 8px; font-size: 12px; color: var(--muted); font-weight: 600; }
+.week { display: grid; grid-template-columns: repeat(7, 1fr); border-bottom: 1px solid var(--line); min-height: 92px; }
+.week:last-child { border-bottom: none; }
+.cell { border-right: 1px solid var(--line); padding: 4px 6px; cursor: pointer; z-index: 0; min-width: 0; }
+.cell:nth-child(7) { border-right: none; }
+.cell:hover { background: #f5f8ff; }
+.cell.other { background: #fafafa; color: #aaa; }
+.cell.weekend { background: #fafafa; }
+.cell.holiday { background: #fff7e6; }
+.cell.today .num { background: var(--accent); color: #fff; border-radius: 10px; padding: 0 6px; }
+.cell.sel { background: #e6eeff !important; }
+.cell.sel-edge { box-shadow: inset 0 0 0 2px var(--accent); }
+.cell .top { display: flex; align-items: baseline; gap: 6px; font-size: 13px; min-width: 0; }
+.cell .hol { font-size: 11px; color: #ad6800; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.bar { pointer-events: none; z-index: 1; margin: 1px 2px; padding: 1px 6px; font-size: 12px; line-height: 18px; border-radius: 4px;
+       white-space: nowrap; overflow: hidden; text-overflow: ellipsis; background: #e8ecf3; border: 1px solid #c9d1de; color: #1f2329; }
+.bar.mine { background: #dbe7ff; border-color: var(--accent); }
+.bar.pending { background: repeating-linear-gradient(45deg, #fff, #fff 4px, #f2f4f7 4px, #f2f4f7 8px); border-style: dashed; }
+.bar.pending.mine { background: repeating-linear-gradient(45deg, #fff, #fff 4px, #e6eeff 4px, #e6eeff 8px); }
+.bar.cont-l { border-top-left-radius: 0; border-bottom-left-radius: 0; border-left-style: dotted; }
+.bar.cont-r { border-top-right-radius: 0; border-bottom-right-radius: 0; border-right-style: dotted; }
+.bar.click { pointer-events: auto; cursor: pointer; }
+.bar.click:hover { filter: brightness(0.95); box-shadow: 0 0 0 1px var(--accent); }
+.bar.cancelling { text-decoration: line-through; color: #646a73; }
+.bar.focus { box-shadow: 0 0 0 2px var(--accent); font-weight: 600; }
+/* Read-only calendars (Approvals): days aren't clickable. */
+.cal.static .cell { cursor: default; }
+.cal.static .cell:hover { background: inherit; }
+.cal.static .cell.other:hover, .cal.static .cell.weekend:hover { background: #fafafa; }
+.cal.static .cell.holiday:hover { background: #fff7e6; }
+.cal-loading { font-size: 12px; color: var(--muted); }
