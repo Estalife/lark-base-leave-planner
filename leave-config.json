@@ -49,9 +49,11 @@
     "endDate": "End Date",
     "proratedEntitlement": "Pro-rated Entitlement",
     "accrualDenominator": "Accrual Denominator",
-    "validityMonths": "Validity (months)"
+    "validityMonths": "Validity (months)",
+    "expiresOn": "Expires on",
+    "requiresAttachment": "Requires Attachment"
   },
-  "_entitlementRules": "Each allocation stays in effect for the Validity (months) on its Leave entitlements row, counted from its allocation date; allocationValidityMonths is used only when that cell is blank. Leave days are counted as calendar days (same as the Base's Days formula) and are taken from the earliest-expiring allocation in effect on each day. Requests in consumingStatuses use entitlement; pendingStatuses are shown as pending only. A leave type is checked against entitlements only for employees who have a Leave entitlements row for it.",
+  "_entitlementRules": "Expires on (single choice) decides when each allocation stops being in effect: 'Validity (months)' = the Validity (months) on its row, counted from its allocation date (allocationValidityMonths when that cell is blank); 'End Date' = the row's End Date (the last day in effect). Blank Expires on works as 'Validity (months)'. Requires Attachment = 'Yes' means a request of that leave type must carry an attachment; the row whose Start Date to End Date covers the request's start date decides. Leave days are counted as calendar days (same as the Base's Days formula) and are taken from the earliest-expiring allocation in effect on each day. Requests in consumingStatuses use entitlement; pendingStatuses are shown as pending only. A leave type is checked against entitlements only for employees who have a Leave entitlements row for it.",
   "allocationValidityMonths": 12,
   "consumingStatuses": [
     "Approved",

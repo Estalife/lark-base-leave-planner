@@ -21,11 +21,34 @@ function addMonths(s, n) {
 }
 const ymd = (y, m, d) => fmt(new Date(Date.UTC(y, m - 1, d)));
 
+// ---------- expiry ----------
+// First day an allocation (given on `date`) is no longer in effect.
+// expiresOn 'endDate': the day after the entitlement's End Date.
+// Otherwise ('validity' or blank): `validityMonths` from the allocation date
+// (the row's own, else `defaultMonths`).
+function expiryOf(ent, date, defaultMonths) {
+  if (ent.expiresOn === 'endDate' && ent.end) return addDays(ent.end, 1);
+  return addMonths(date, ent.validityMonths || defaultMonths);
+}
+
+// Whether a request of this leave type starting on `date` needs an attachment: decided by
+// the row whose Start Date to End Date covers the date, else that work year's row, else the
+// latest row. `ents`: this employee's rows for the leave type.
+function requiresAttachment(ents, date) {
+  const rows = [...ents].sort((a, b) => (b.workYear || 0) - (a.workYear || 0));
+  const row = rows.find((e) => e.start && e.end && e.start <= date && date <= e.end)
+    || rows.find((e) => String(e.workYear) === String(date).slice(0, 4))
+    || rows[0];
+  return !!row?.requiresAttachment;
+}
+
 // ---------- allocation schedule ----------
 // ent: { workYear, start, end, annual, prorated, denominator }
 // Periods: 12/denominator months each, starting Jan 1. The first period an employee
-// is active in is pro-rated by days; the final allocation tops up to `prorated`
-// (the Base rounds the pro-rated entitlement up to 0.1).
+// is active in is pro-rated by days. The total must equal `prorated` (the Base's
+// pro-rated entitlement, rounded up to 0.1): when the employee joined mid-period,
+// the first (pro-rated) allocation absorbs the difference so every later one is a
+// whole installment; otherwise the final allocation does (e.g. a leaver's last period).
 // Returns [{ date, amount }] in date order.
 function allocationSchedule(ent) {
   const { workYear: y, start, end, annual, prorated, denominator: D } = ent;
@@ -40,16 +63,17 @@ function allocationSchedule(ent) {
     if (start > pStart) {
       // Joined mid-period: allocate on the start date, pro-rated by days remaining.
       const frac = (daysBetween(start, pEnd) + 1) / (daysBetween(pStart, pEnd) + 1);
-      out.push({ date: start, amount: per * frac });
+      out.push({ date: start, amount: per * frac, partial: true });
     } else {
       out.push({ date: pStart, amount: per });
     }
   }
   if (!out.length) return out;
-  // Final allocation tops up (or trims) so the total equals the pro-rated entitlement.
-  const before = out.slice(0, -1).reduce((t, a) => t + a.amount, 0);
-  out[out.length - 1].amount = Math.max(0, prorated - before);
-  return out;
+  // One allocation tops up (or trims) so the total equals the pro-rated entitlement.
+  const adjust = out[0].partial ? 0 : out.length - 1;
+  const others = out.reduce((t, a, i) => (i === adjust ? t : t + a.amount), 0);
+  out[adjust].amount = Math.max(0, prorated - others);
+  return out.map(({ date, amount }) => ({ date, amount }));
 }
 
 // ---------- leave days ----------
@@ -82,7 +106,7 @@ function leaveTypeBalance(entitlements, requests, opts) {
     for (const a of allocationSchedule(ent)) {
       tranches.push({
         workYear: ent.workYear, date: a.date, amount: a.amount,
-        expires: addMonths(a.date, ent.validityMonths || validityMonths), // first day it's no longer in effect
+        expires: expiryOf(ent, a.date, validityMonths), // first day it's no longer in effect
         used: 0,     // taken: approved leave dated on or before today
         booked: 0,   // approved leave dated after today
         pending: 0,  // leave awaiting approval, any date
@@ -168,7 +192,7 @@ function buildTranches(entitlements, validityMonths) {
   const out = [];
   for (const ent of entitlements) {
     for (const a of allocationSchedule(ent)) {
-      out.push({ workYear: ent.workYear, date: a.date, amount: a.amount, expires: addMonths(a.date, ent.validityMonths || validityMonths), spent: 0 });
+      out.push({ workYear: ent.workYear, date: a.date, amount: a.amount, expires: expiryOf(ent, a.date, validityMonths), spent: 0 });
     }
   }
   return out.sort((a, b) => a.date.localeCompare(b.date));
@@ -256,9 +280,20 @@ function validateRequest(req, ctx, { skipSuggestion } = {}) {
       if (validateRequest(cand, ctx, { skipSuggestion: true }).ok) { result.suggestion = { start: cand.start, end: cand.end }; break; }
     }
   }
+
+  // Attachment: required by the leave type's entitlement row. A request being edited
+  // keeps the file it already has unless a new one replaces it.
+  if (!skipSuggestion && req.leaveType && days.length) {
+    result.attachmentRequired = requiresAttachment(ctx.entitlements.filter((e) => e.leaveType === req.leaveType), req.start);
+    const kept = ctx.excludeId && ctx.requests.find((r) => r.id === ctx.excludeId)?.attachments?.length > 0;
+    if (result.attachmentRequired && !req.hasAttachment && !kept) {
+      errors.push({ rule: 'attachment', msg: `${req.leaveType} needs an attachment.` });
+      result.ok = false;
+    }
+  }
   return result;
 }
 
 const isDate = (x) => typeof x === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(x) && fmt(parse(x)) === x;
 
-module.exports = { allocationSchedule, leaveDays, leaveTypeBalance, validateRequest, addMonths, addDays, isDate };
+module.exports = { allocationSchedule, leaveDays, leaveTypeBalance, validateRequest, addMonths, addDays, isDate, expiryOf, requiresAttachment };

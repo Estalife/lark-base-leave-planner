@@ -446,6 +446,10 @@ async function loadMyEntitlements(token, me) {
         const n = parse.numberOf(f[NF.validityMonths]);
         return Number.isInteger(n) && n > 0 ? n : null;
       })(),
+      // 'endDate': allocations stay in effect until End Date. Otherwise (Validity (months) or
+      // blank): for Validity (months) from each allocation date.
+      expiresOn: /end/i.test(textOf(f[NF.expiresOn])) ? 'endDate' : 'validity',
+      requiresAttachment: /^\s*yes\s*$/i.test(textOf(f[NF.requiresAttachment])),
       start: dateOf(f[NF.startDate]),
       end: dateOf(f[NF.endDate]),
     };
@@ -458,13 +462,21 @@ async function loadMyEntitlements(token, me) {
 // leave older than two validity periods before 1 Jan of this year can't affect any balance
 // shown (the second period covers older leave that used up allocations later leave would
 // otherwise take). Older requests are left out of the app, including its history list.
-// The validity used is the longest on the user's own entitlement rows (default if none).
+// The validity used is the longest on the user's own entitlement rows (default if none); a row
+// that expires on its End Date counts the months from 1 Jan of its work year to that date.
 function requestsCutoff(validityMonths) {
   const jan1 = leave.todayIn(TZ).slice(0, 4) + '-01-01';
   return entitlements.addMonths(jan1, -2 * validityMonths);
 }
+function validityMonthsOf(e) {
+  if (e.expiresOn === 'endDate' && e.end && e.workYear) {
+    const [y, m] = e.end.split('-').map(Number);
+    return Math.max(0, (y - e.workYear) * 12 + m);
+  }
+  return e.validityMonths || 0;
+}
 const longestValidityOf = (ents) =>
-  Math.max(LEAVE_CFG.allocationValidityMonths, ...ents.map((e) => e.validityMonths || 0));
+  Math.max(LEAVE_CFG.allocationValidityMonths, ...ents.map(validityMonthsOf));
 // Each user's longest validity, remembered from their last entitlement read on this server.
 // Only a guess for the first query: answers that need it exact use loadMine(), which checks it.
 const knownValidity = new Map();
@@ -556,9 +568,15 @@ async function loadRequestsOf(token, applicantIds, statuses, label, range, cache
 
 // Just my own requests, with status info: enough to check or submit a request.
 // With entitlements too, since every caller needs both.
+// leaveTypes here = the types I can apply for: those on my own Leave entitlements rows, in the
+// order of the Leave requests table's Leave type options (types not among them last, A–Z).
 async function loadMyLeaveData(session) {
   const [info, { ents, records }] = await Promise.all([loadStatusInfo(session.token), loadMine(session.token, session.openId)]);
-  return { ...info, records, ents };
+  return { ...info, leaveTypes: entitledTypes(ents, info.leaveTypes), records, ents };
+}
+function entitledTypes(ents, fieldOrder = []) {
+  const mine = [...new Set(ents.map((e) => e.leaveType).filter(Boolean))];
+  return [...fieldOrder.filter((t) => mine.includes(t)), ...mine.filter((t) => !fieldOrder.includes(t)).sort()];
 }
 
 // Status options and leave types from the leave table's field list (cached).
@@ -658,7 +676,8 @@ function balancesFor(userId, ents, records, today) {
   const myReqs = records.filter((r) => r.applicantIds.includes(userId));
   return [...new Set(myEnts.map((e) => e.leaveType))].map((t) => {
     const b = entitlements.leaveTypeBalance(myEnts.filter((e) => e.leaveType === t), myReqs.filter((r) => r.leaveType === t), balanceOpts(today));
-    return { leaveType: t, applicable: b.applicable, pending: b.pending, booked: b.planned };
+    return { leaveType: t, applicable: b.applicable, pending: b.pending, booked: b.planned,
+      requiresAttachment: entitlements.requiresAttachment(myEnts.filter((e) => e.leaveType === t), today) };
   });
 }
 
@@ -768,6 +787,7 @@ function cleanRequest(b) {
     startHalf: b.startHalf === 'PM' ? 'PM' : 'AM',
     endHalf: b.endHalf === 'AM' ? 'AM' : 'PM',
     reason: String(b.reason || '').slice(0, 2000),
+    hasAttachment: !!b.hasAttachment, // check: a file is chosen (submit sets it from the upload)
   };
 }
 
@@ -886,7 +906,9 @@ async function leaveSubmit(session, body) {
   const d = await loadMyLeaveData(session);
   const ents = d.ents;
   const today = leave.todayIn(TZ);
-  const req = cleanRequest(body);
+  const att = cleanAttachment(body.attachment);
+  if (att.error) return { status: 400, body: { error: att.error } };
+  const req = { ...cleanRequest(body), hasAttachment: !!att.file };
   const mine = d.records.filter((r) => r.applicantIds.includes(session.openId));
   let existing;
   if (body.recordId) {
@@ -897,8 +919,6 @@ async function leaveSubmit(session, body) {
   }
   const v = entitlements.validateRequest(req, validationContext(session, d, ents, today, existing?.id));
   if (!v.ok) return { status: 422, body: { error: 'Request not valid.', validation: v } };
-  const att = cleanAttachment(body.attachment);
-  if (att.error) return { status: 400, body: { error: att.error } };
 
   const fields = {
     [F.leaveType]: req.leaveType,

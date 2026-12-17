@@ -76,7 +76,7 @@
           </div>
           <p class="total" id="totalDays"><span class="hint">Pick dates on the calendar: click the first day, then the last.</span></p>
           <label>Remarks (optional) <input type="text" name="reason" maxlength="500"></label>
-          <label>Attachment (optional) <input type="file" name="attachment" id="attachment"></label>
+          <label>Attachment <span id="attachNeed">(optional)</span> <input type="file" name="attachment" id="attachment"></label>
           <p class="hint attach-note">Only one file can be attached, up to 3 MB. If you need to send several, combine them into one file (for example, a single PDF) first.</p>
           <p class="error" id="attachError" hidden></p>
           <div class="buttons">
@@ -240,11 +240,11 @@
 
     // ---------- side panel ----------
     function renderPanel() {
-      renderBalances();
       const sel = $('leaveType');
       const cur = sel.value;
       sel.innerHTML = data.leaveTypes.map((t) => `<option>${esc(t)}</option>`).join('');
       if (cur) sel.value = cur;
+      renderBalances(); // shows the type now selected
       const r = data.rules;
       $('rulesNote').textContent = `Leave can be booked ahead or after the fact. Each day is checked against the allocations in effect on that day, ` +
         `after your approved and pending leave.`;
@@ -265,8 +265,14 @@
     }
 
     function renderBalances() {
-      if (!data.balances.length) { $('balances').innerHTML = '<span class="muted">No entitlements recorded.</span>'; return; }
-      $('balances').innerHTML = data.balances.map((b) => {
+      // Only the leave type chosen in Type of leave.
+      const type = $('applyForm').leaveType.value;
+      const shown = data.balances.filter((b) => b.leaveType === type);
+      if (!shown.length) {
+        $('balances').innerHTML = `<span class="muted">${type ? `No ${esc(type)} entitlement recorded for you.` : 'Choose a type of leave to see your balance.'}</span>`;
+        return;
+      }
+      $('balances').innerHTML = shown.map((b) => {
         const p = projection?.balances.find((x) => x.leaveType === b.leaveType);
         return `<div>${esc(b.leaveType)}
           <b>${n2(b.applicable)}</b>applicable today${b.pending ? `, after ${n2(b.pending)} day(s) pending approval` : ''}
@@ -312,8 +318,17 @@
     // disabled until it passes. (Submit is still checked again by the server.)
     let checkSeq = 0, checkTimer = null;
     function setSubmitBlocked(blocked) { $('submitBtn').disabled = blocked; }
+    // "(required)" beside Attachment: from the last check, else the leave type's current rule.
+    function setAttachmentNeed(required) {
+      if (required === undefined) {
+        const t = $('applyForm').leaveType.value;
+        required = !!(data?.balances || []).find((b) => b.leaveType === t)?.requiresAttachment;
+      }
+      $('attachNeed').textContent = required ? '(required)' : '(optional)';
+    }
     function autoCheck() {
       clearTimeout(checkTimer);
+      setAttachmentNeed();
       const f = $('applyForm');
       if (!f.start.value || !f.leaveType.value) { setSubmitBlocked(false); return; }
       const seq = ++checkSeq;
@@ -328,6 +343,7 @@
           return setSubmitBlocked(false);
         }
         const v = res.data;
+        if (v.attachmentRequired !== undefined) setAttachmentNeed(v.attachmentRequired);
         if (note()) {
           note().innerHTML = v.ok
             ? '<span class="ok">· OK to submit</span>'
@@ -338,7 +354,7 @@
       }, 300);
     }
     const f0 = $('applyForm');
-    f0.leaveType.addEventListener('change', autoCheck);
+    f0.leaveType.addEventListener('change', () => { renderBalances(); autoCheck(); });
     ['start', 'end', 'startHalf', 'endHalf'].forEach((n) => f0[n].addEventListener('change', () => {
       picking = null;
       if (n === 'start' && f0.start.value) cal.month = monthOf(f0.start.value);
@@ -381,7 +397,8 @@
     const formRequest = () => {
       const f = $('applyForm');
       return { leaveType: f.leaveType.value, start: f.start.value, end: f.end.value || f.start.value,
-               startHalf: f.startHalf.value, endHalf: f.endHalf.value, reason: f.reason.value, recordId: editingId };
+               startHalf: f.startHalf.value, endHalf: f.endHalf.value, reason: f.reason.value, recordId: editingId,
+               hasAttachment: !!$('attachment').files[0] };
     };
 
     async function check() {
@@ -402,6 +419,7 @@
       const problem = attachmentProblem();
       $('attachError').hidden = !problem;
       $('attachError').textContent = problem;
+      autoCheck(); // a required attachment may now be there (or gone)
     });
     function readAttachment() {
       const file = $('attachment').files[0];
@@ -474,6 +492,7 @@
         editingId = r.id;
         const f = $('applyForm');
         f.leaveType.value = r.leaveType;
+        renderBalances();
         f.start.value = r.start;
         f.end.value = r.end;
         f.startHalf.value = r.startHalf === 'PM' ? 'PM' : 'AM';
