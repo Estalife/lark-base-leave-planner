@@ -64,13 +64,16 @@
           <label>Type of leave <select name="leaveType" id="leaveType" required></select></label>
           <div class="row">
             <label>Start date <input type="date" name="start" required></label>
-            <label>First day
+            <label id="startHalfWrap">First day
               <select name="startHalf"><option value="AM">Full day</option><option value="PM">Afternoon only</option></select>
+            </label>
+            <label id="dayPartWrap" hidden>Day
+              <select name="dayPart"><option value="full">Full day</option><option value="am">Morning only</option><option value="pm">Afternoon only</option></select>
             </label>
           </div>
           <div class="row">
             <label>End date <input type="date" name="end" required></label>
-            <label>Last day
+            <label id="endHalfWrap">Last day
               <select name="endHalf"><option value="PM">Full day</option><option value="AM">Morning only</option></select>
             </label>
           </div>
@@ -301,9 +304,27 @@
       return Math.max(0, n - (f.startHalf.value === 'PM' ? 0.5 : 0) - (f.endHalf.value === 'AM' ? 0.5 : 0));
     }
 
+    // One-day leave: a single "Day" choice (full day, morning or afternoon) instead of
+    // First day / Last day. It sets the same start and end halves the Base stores.
+    const DAY_PART = { full: ['AM', 'PM'], am: ['AM', 'AM'], pm: ['PM', 'PM'] };
+    function syncDayPart() {
+      const f = $('applyForm');
+      const single = !!f.start.value && f.end.value === f.start.value;
+      if (single && $('dayPartWrap').hidden) {
+        // Becoming one day: pick the choice matching the current halves.
+        const part = Object.keys(DAY_PART).find((k) => DAY_PART[k][0] === f.startHalf.value && DAY_PART[k][1] === f.endHalf.value) || 'full';
+        f.dayPart.value = part;
+        [f.startHalf.value, f.endHalf.value] = DAY_PART[part];
+      }
+      $('dayPartWrap').hidden = !single;
+      $('startHalfWrap').hidden = single;
+      $('endHalfWrap').hidden = single;
+    }
+
     function onDatesChanged() {
       const f = $('applyForm');
       if (f.start.value && (!f.end.value || f.end.value < f.start.value)) f.end.value = f.start.value;
+      syncDayPart();
       const n = localDays();
       $('totalDays').innerHTML = f.start.value
         ? `Total: <b>${n2(n)}</b> day(s)${picking ? ' <span class="hint">· click the last day</span>' : ''} <span id="checkNote"></span>`
@@ -355,6 +376,10 @@
     }
     const f0 = $('applyForm');
     f0.leaveType.addEventListener('change', () => { renderBalances(); autoCheck(); });
+    f0.dayPart.addEventListener('change', () => {
+      [f0.startHalf.value, f0.endHalf.value] = DAY_PART[f0.dayPart.value];
+      onDatesChanged();
+    });
     ['start', 'end', 'startHalf', 'endHalf'].forEach((n) => f0[n].addEventListener('change', () => {
       picking = null;
       if (n === 'start' && f0.start.value) cal.month = monthOf(f0.start.value);
@@ -449,6 +474,7 @@
       if (out.validation && !ok) { checkSeq++; clearTimeout(checkTimer); setSubmitBlocked(true); if ($('checkNote')) $('checkNote').innerHTML = ''; return showResult(out.validation); }
       if (!ok) return showResult(null, { error: out.error });
       $('applyForm').reset();
+      syncDayPart();
       $('attachError').hidden = true;
       picking = null;
       checkSeq++; setSubmitBlocked(false);
