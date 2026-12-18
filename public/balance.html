@@ -94,9 +94,9 @@
           <div class="breakdown" id="pl_${i}" ${pOpen ? '' : 'hidden'}>${plannedTable(pl)}</div>
         </section>`;
       }).join('') : '<p class="muted">No entitlements or leave recorded for you yet.</p>';
-      $('rulesNote').textContent = `Each allocation stays in effect until the date shown under "In effect until": either a number of months after it's allocated, or the entitlement's end date, as set on the entitlement. ` +
-        `Approved and pending leave is deducted as soon as it's applied for, from the allocation that expires first among those in effect on each leave day; ` +
-        `cancelled or rejected leave is given back. Leave counts as utilized once it's approved and its date arrives. Planned leave is leave dated after today, approved or pending.`;
+      // $('rulesNote').textContent = `Each allocation stays in effect until the date shown under "In effect until": either a number of months after it's allocated, or the entitlement's end date, as set on the entitlement. ` +
+      //   `Approved and pending leave is deducted as soon as it's applied for, from the allocation that expires first among those in effect on each leave day; ` +
+      //   `cancelled or rejected leave is given back. Leave counts as utilized once it's approved and its date arrives. Planned leave is leave dated after today, approved or pending.`;
     }
 
     function plannedTable(pl) {
@@ -136,7 +136,7 @@
 
     function render() {
       const s = state;
-      $('hello').textContent = `Today is ${fmtDate(s.today)}. Calculated from your entitlements and requests in Lark Base.`;
+      $('hello').textContent = `As of ${fmtDate(s.today)}.`;
       renderBalances();
 
       $('mine').innerHTML = s.myRequests.length ? `
