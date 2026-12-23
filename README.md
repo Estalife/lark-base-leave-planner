@@ -13,14 +13,19 @@ A company leave planner that uses Lark Base as its database. Staff open it insid
   - Expanding the applicable balance shows each allocation month, how much it gave, and how much is left.
 - **Apply leave**
   - A month calendar shows your leave, your team's approved leave and public holidays.
-  - The request is checked as you pick dates. If there isn't enough leave, the reason appears next to the total and Submit is disabled.
+  - Type of leave lists the leave types you have an entitlement row for, and the panel shows the balance of the type you choose.
+  - You pick the days on the calendar, each as a full day, morning (AM) or afternoon (PM). Days don't need to be back to back, so a long weekend around a public holiday is one request.
+  - The request is checked as you pick days. If there isn't enough leave, the reason appears next to the total and Submit is disabled.
   - For future dates, you see your projected balance on that date.
-  - You can attach one file of up to 3 MB.
+  - You can attach one file of up to 3 MB. Leave types set to **Requires Attachment** need one before you can submit.
   - Clicking your own pending or approved leave shows its details and lets you cancel it, with a reason.
 - **Leave approvals**
   - Only approvers see this tab.
   - It lists the requests and cancellation requests waiting for you, with their remarks and attachments, next to a calendar of your team's approved leave.
   - The first approver to approve or reject a request decides it.
+- **English and Simplified Chinese**
+  - The app follows the language set in Lark: Chinese when Lark is in Chinese, English otherwise.
+  - Statuses are shown in Chinese but stored in the Base in English. Remarks the app writes to the Base, such as "Approved by …", stay in English.
 
 ## How leave is calculated
 
@@ -32,22 +37,35 @@ All figures come from Base records; no balance is stored.
     - `6`: half-yearly;
     - `3`: quarterly;
     - `1`: all at the start of the year.
-  - A part year is pro-rated using the row's start date.
-- **Each allocation stays in effect for Validity (months)** from the date it's made. The default is 12 months if the field is blank.
+  - A part year is pro-rated using the row's start date. The first, pro-rated allocation also takes any rounding difference, so the allocations add up to the row's Pro-rated Entitlement and every later one is a full installment.
+- **Expires on** sets how long each allocation stays in effect:
+  - **Validity (months):** that many months from the date it's allocated. If Validity (months) is blank, the default is 12 months.
+  - **End Date:** until the row's End Date, inclusive.
+  - If Expires on is blank, Validity (months) applies.
 - **Leave uses the allocation that expires first** among those in effect on each leave day.
 - **Approved and pending leave both hold their allocations.** A new request can only use what's left. To free up allocations held by future leave, cancel that leave first.
-- **Leave types with no entitlement row** for the person, such as off-in-lieu, aren't checked against a balance.
+- **People can only apply for leave types they have an entitlement row for.** To offer a type such as unpaid leave, give the person a row for it.
+- **Requires Attachment** set to Yes means a request of that type must include a file. The row whose Start Date to End Date covers the leave's start date decides.
 
 ## Lark Base setup
 
-The app uses four tables in one Base. Field names must match the ones below; capitalisation and spacing don't matter. To use different names, change them in [leave-config.json](leave-config.json).
+The app uses five tables in one Base. Field names must match the ones below; capitalisation and spacing don't matter. To use different names, change them in [leave-config.json](leave-config.json).
 
 | Table | Fields |
 |---|---|
-| Leave requests | Applicant, Leave type, Start date, End date, Start AM/PM, End AM/PM, Status, Application remarks, Approved at, Application approval/rejection remarks, Cancellation remarks, Cancellation approval/rejection remarks, Application attachment |
+| Leave requests | Applicant, Leave type, Leave Periods (two-way link to Leave periods), Status, Application remarks, Approved at, Application approval/rejection remarks, Cancellation remarks, Cancellation approval/rejection remarks, Application attachment |
+| Leave periods | Leave Request (the other side of the link), Leave Period Start, Leave Period End, Start AM/PM, End AM/PM, and three lookups through the link: Applicant, Status, Leave Type |
 | Employees | Lark user, Approvers (one or more people), Joined Date |
-| Leave entitlements | Employee, Leave type, Work Year, Annual Entitlement, Start Date, End Date, Pro-rated Entitlement, Accrual Denominator, Validity (months) |
+| Leave entitlements | Employee, Leave type, Work Year, Annual Entitlement, Start Date, End Date, Pro-rated Entitlement, Accrual Denominator, Validity (months), Expires on, Requires Attachment |
 | Public Holidays | PH_ID (shown on the calendar), Title, Start date, End date |
+
+**Options on Leave entitlements:** Expires on is a single choice of `Validity (months)` or `End Date`. Requires Attachment is a single choice of `Yes` or `No`.
+
+**Optional on Leave entitlements:** a text field **Chinese name** gives the leave type's name in Chinese, shown when the app is in Chinese. Without it, leave types keep their Base name.
+
+**Leave periods:** one row per run of back-to-back leave days of a request. A request on 25 March and 29 March has two rows. Start AM/PM is `PM` when the first day is afternoon only, End AM/PM is `AM` when the last day is morning only; otherwise `AM` and `PM`. A request's dates come only from its period rows. The app finds leave by searching this table by Applicant and dates, so the three lookups are required.
+
+**Nothing is deleted:** cancelled, withdrawn and rejected leave keeps its period rows as history. A period no longer needed after a resubmission is unlinked from its request, not deleted.
 
 **Status options** on Leave requests: Pending approval, Approved, Rejected, Cancelled, Withdrawn, Pending cancellation, Returned, Taken.
 
@@ -86,6 +104,7 @@ Copy [.env.example](.env.example) to `.env` and fill it in. `.env` is git-ignore
 | `SESSION_SECRET` | At least 32 random characters, used to encrypt the sign-in cookie. Generate one with `node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"`. Changing it signs everyone out. |
 | `LARK_BASE_APP_TOKEN` | The Base ID, from its address: `…/base/<APP_TOKEN>?table=<TABLE_ID>` |
 | `LARK_BASE_TABLE_ID` | Leave requests table |
+| `LARK_BASE_LEAVE_PERIODS_TABLE_ID` | Leave periods table (the older name `LARK_BASE_LEAVE_DAYS_TABLE_ID` also works) |
 | `LARK_BASE_EMPLOYEES_TABLE_ID` | Employees table |
 | `LARK_BASE_ENTITLEMENTS_TABLE_ID` | Leave entitlements table |
 | `LARK_BASE_PUBLIC_HOLIDAYS_TABLE_ID` | Public Holidays table |
@@ -124,6 +143,7 @@ Vercel limits requests to 4.5 MB, which is why attachments are capped at 3 MB.
 | [leave.js](leave.js), [base-parse.js](base-parse.js) | Date helpers and Base value parsing |
 | [leave-config.json](leave-config.json) | Field names, status names, time zone and defaults |
 | [public/](public/) | Pages: sign-in (`index.html`), Leave balance, Apply leave, Leave approvals, and the shared calendar |
+| [public/i18n.js](public/i18n.js) | All text the app shows, in English and Chinese, used by the pages and the server |
 | [api/index.js](api/index.js), [vercel.json](vercel.json) | Vercel entry point and routing |
 
 ## Security notes

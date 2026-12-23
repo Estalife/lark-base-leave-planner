@@ -6,13 +6,16 @@ const leave = require('./leave');
 const entitlements = require('./entitlements');
 const parse = require('./base-parse');
 const LEAVE_CFG = require('./leave-config.json');
+// English and Chinese text, shared with the pages (see public/i18n.js).
+const I18N = require('./public/i18n.js');
 
 // Logs never show a full Lark user ID (open_id ou_…, union_id on_…) or the Base, table or
 // app IDs from .env: only the last 4 characters, e.g. ou_…72d9, tbl…sH78K -> …H78K.
 // Applied to everything this server logs.
 const keep4 = (id, prefix = '') => `${prefix}…${id.slice(-4)}`;
 const configuredIds = ['LARK_APP_ID', 'LARK_BASE_APP_TOKEN', 'LARK_BASE_TABLE_ID',
-  'LARK_BASE_EMPLOYEES_TABLE_ID', 'LARK_BASE_ENTITLEMENTS_TABLE_ID', 'LARK_BASE_PUBLIC_HOLIDAYS_TABLE_ID']
+  'LARK_BASE_EMPLOYEES_TABLE_ID', 'LARK_BASE_ENTITLEMENTS_TABLE_ID', 'LARK_BASE_PUBLIC_HOLIDAYS_TABLE_ID',
+  'LARK_BASE_LEAVE_PERIODS_TABLE_ID', 'LARK_BASE_LEAVE_DAYS_TABLE_ID']
   .map((k) => process.env[k]).filter((v) => v && v.length >= 6);
 const maskLarkIds = (text) => {
   let out = String(text);
@@ -42,6 +45,8 @@ const BASE_TABLE_ID = process.env.LARK_BASE_TABLE_ID;
 const EMPLOYEES_TABLE_ID = process.env.LARK_BASE_EMPLOYEES_TABLE_ID;
 const ENTITLEMENTS_TABLE_ID = process.env.LARK_BASE_ENTITLEMENTS_TABLE_ID;
 const HOLIDAYS_TABLE_ID = process.env.LARK_BASE_PUBLIC_HOLIDAYS_TABLE_ID;
+// Leave periods table (was Leave Days; the old setting name still works).
+const PERIODS_TABLE_ID = process.env.LARK_BASE_LEAVE_PERIODS_TABLE_ID || process.env.LARK_BASE_LEAVE_DAYS_TABLE_ID;
 
 // Set VERIFY_SCOPED_QUERIES=1 to cross-check every scoped Base query against a full
 // table read (logged, never sent to the browser). For testing the filters only.
@@ -55,6 +60,17 @@ if (!APP_ID || !APP_SECRET) {
 const { AsyncLocalStorage } = require('node:async_hooks');
 const { Readable } = require('node:stream');
 const callStats = new AsyncLocalStorage();
+// Messages for the person asking, in their language (from the browser's Accept-Language,
+// which inside Lark follows Lark's language setting).
+const reqLang = () => callStats.getStore()?.lang || 'en';
+const tr = (key, vars) => I18N.translate(reqLang(), key, vars);
+// "Leave periods: records/search" for the timing log: which table and endpoint, no IDs.
+function callLabel(urlPath) {
+  const tables = { [BASE_TABLE_ID]: 'Leave requests', [PERIODS_TABLE_ID]: 'Leave periods', [EMPLOYEES_TABLE_ID]: 'Employees',
+    [ENTITLEMENTS_TABLE_ID]: 'Leave entitlements', [HOLIDAYS_TABLE_ID]: 'Public Holidays' };
+  const m = urlPath.split('?')[0].match(/\/tables\/([^/]+)\/(.*)$/);
+  return m ? `${tables[decodeURIComponent(m[1])] || 'table'}: ${m[2].replace(/records\/rec\w+/, 'records/…')}` : urlPath.split('?')[0].replace(/^\/open-apis\//, '');
+}
 async function larkFetch(urlPath, { method = 'GET', token, body } = {}) {
   const stats = callStats.getStore();
   if (stats) stats.calls++;
@@ -68,7 +84,7 @@ async function larkFetch(urlPath, { method = 'GET', token, body } = {}) {
     body: body ? JSON.stringify(body) : undefined,
   });
   const json = await res.json();
-  if (stats) stats.slowest = Math.max(stats.slowest || 0, Date.now() - t0);
+  if (stats && Date.now() - t0 >= (stats.slowest || 0)) { stats.slowest = Date.now() - t0; stats.slowestCall = callLabel(urlPath); }
   if (json.code === 1254045) { // FieldNameNotFound: say which configured names the table lacks
     const known = [...missingFields.entries()].filter(([, m]) => m.length).map(([t, m]) => `${t}: ${m.join(', ')}`);
     throw new Error(`A field name in leave-config.json isn't in the Base${known.length ? ` (${known.join('; ')})` : ''}. Check the field names in leave-config.json.`);
@@ -79,7 +95,9 @@ async function larkFetch(urlPath, { method = 'GET', token, body } = {}) {
     // can reach the browser, so they name the endpoint without IDs or query strings.
     console.error(`Lark call failed: ${urlPath} code=${json.code} msg=${json.msg ?? json.message}`);
     const endpoint = urlPath.split('?')[0].replace(/\/(apps|tables|records|medias)\/[^/]+/g, '/$1/…');
-    throw new Error(`Lark request ${endpoint} failed: code=${json.code} msg=${json.msg ?? json.message}`);
+    const err = new Error(`Lark request ${endpoint} failed: code=${json.code} msg=${json.msg ?? json.message}`);
+    err.larkCode = json.code;
+    throw err;
   }
   return json;
 }
@@ -136,8 +154,23 @@ const queryCache = new Map(); // token|table|filter -> { at, value, inflight }
 function clearQueryCache(token) {
   for (const k of queryCache.keys()) if (k.startsWith(token + '|')) queryCache.delete(k);
 }
-function searchRecords(token, tableId, filter, label, expect, { ttl = QUERY_TTL_MS, stale = 0 } = {}) {
-  const key = `${token}|${tableId}|${JSON.stringify(filter)}`;
+function searchRecords(token, tableId, filter, label, expect, opts) {
+  return cachedQuery(`${token}|${tableId}|${JSON.stringify(filter)}`, () => runSearch(token, tableId, filter, label, expect), opts);
+}
+// Records by ID (Lark returns up to 100 per call), cached like searches.
+function getRecords(token, tableId, ids, opts) {
+  const unique = [...new Set(ids)].sort();
+  if (!unique.length) return Promise.resolve([]);
+  return cachedQuery(`${token}|${tableId}|ids:${unique.join(',')}`, async () => {
+    const chunks = [];
+    for (let i = 0; i < unique.length; i += 100) chunks.push(unique.slice(i, i + 100));
+    const answers = await Promise.all(chunks.map((record_ids) => larkFetch(baseTablePath('records/batch_get', tableId), {
+      method: 'POST', token, body: { record_ids, user_id_type: 'open_id', automatic_fields: false },
+    })));
+    return answers.flatMap((json) => json.data.records || json.data.items || []);
+  }, opts);
+}
+function cachedQuery(key, run, { ttl = QUERY_TTL_MS, stale = 0 } = {}) {
   let entry = queryCache.get(key);
   const age = entry && entry.value ? Date.now() - entry.at : Infinity;
   if (age < ttl) return Promise.resolve(entry.value);
@@ -147,7 +180,7 @@ function searchRecords(token, tableId, filter, label, expect, { ttl = QUERY_TTL_
     queryCache.set(key, entry);
   }
   if (!entry.inflight) {
-    entry.inflight = runSearch(token, tableId, filter, label, expect).then(
+    entry.inflight = run().then(
       (value) => { entry.value = value; entry.at = Date.now(); entry.inflight = null; return value; },
       (err) => { entry.inflight = null; if (!entry.value) queryCache.delete(key); throw err; });
   }
@@ -242,11 +275,22 @@ async function uploadAttachment(token, { name, type, bytes }) {
 function cleanAttachment(a) {
   if (!a) return { file: null };
   const name = String(a.name || '').replace(/[\\/\x00-\x1f]/g, '_').trim().slice(0, 200);
-  if (!name || typeof a.data !== 'string') return { error: 'The attachment could not be read. Choose the file again.' };
+  if (!name || typeof a.data !== 'string') return { error: tr('srv.attachUnreadable') };
   const bytes = Buffer.from(a.data, 'base64');
-  if (!bytes.length) return { error: 'The attached file is empty.' };
-  if (bytes.length > MAX_ATTACHMENT_BYTES) return { error: 'The attachment is larger than 3 MB.' };
+  if (!bytes.length) return { error: tr('srv.attachEmpty') };
+  if (bytes.length > MAX_ATTACHMENT_BYTES) return { error: tr('srv.attachTooBig') };
   return { file: { name, type: String(a.type || '').slice(0, 100), bytes } };
+}
+
+// Create or update several records of a table in one call
+// (op: batch_create { records: [{ fields }] }, batch_update { records: [{ record_id, fields }] }).
+// The app never deletes records: cancelled and withdrawn leave keeps its rows as history.
+async function batchWrite(token, tableId, op, body) {
+  const params = new URLSearchParams({ user_id_type: 'open_id' });
+  if (op === 'batch_create') params.set('client_token', crypto.randomUUID());
+  const out = await larkFetch(baseTablePath(`records/${op}?${params}`, tableId), { method: 'POST', token, body });
+  clearQueryCache(token);
+  return out;
 }
 
 // Update one record's fields.
@@ -283,19 +327,85 @@ const TZ = LEAVE_CFG.timezone;
 const { textOf, usersOf } = parse;
 const dateOf = (v) => parse.dateOf(v, TZ);
 
-function normalizeRecord(r) {
+// ---- Leave periods: one row per run of back-to-back leave days, linked to its request ----
+// Stored as periods (start, end, AM/PM at each end); the app works with the days they cover
+// (entitlements.periodDays / dayRuns convert both ways).
+const PF = { ...LEAVE_CFG.leavePeriodFields };
+const HALVES = LEAVE_CFG.halves; // 'AM' | 'PM' -> the Base's Start/End AM/PM option
+async function resolvePeriodFields(token) {
+  if (!PERIODS_TABLE_ID) throw new Error('Set LARK_BASE_LEAVE_PERIODS_TABLE_ID in .env and restart.');
+  return resolveTableFields(token, PERIODS_TABLE_ID, PF, LEAVE_CFG.leavePeriodFields, 'Leave periods');
+}
+const halfOf = (v, fallback) => {
+  const t = textOf(v).trim().toLowerCase();
+  return t === HALVES.AM.toLowerCase() ? 'AM' : t === HALVES.PM.toLowerCase() ? 'PM' : fallback;
+};
+// Record IDs from a link field ({ link_record_ids }, or a list of them).
+function linkIdsOf(v) {
+  if (!v) return [];
+  if (typeof v === 'string') return [v];
+  if (Array.isArray(v)) return v.flatMap(linkIdsOf);
+  if (typeof v === 'object') return [...(v.link_record_ids || []), ...(v.record_ids || [])];
+  return [];
+}
+// A blank Start AM/PM means the first day is whole; a blank End AM/PM, the last day is whole.
+function normalizePeriod(row) {
+  const f = row.fields || {};
+  const start = dateOf(f[PF.start]);
+  return {
+    id: row.record_id,
+    requestIds: linkIdsOf(f[PF.request]),
+    start,
+    end: dateOf(f[PF.end]) || start,
+    startHalf: halfOf(f[PF.startHalf], 'AM'),
+    endHalf: halfOf(f[PF.endHalf], 'PM'),
+    applicants: usersOf(f[PF.applicant]),
+    applicantIds: usersOf(f[PF.applicant]).map((u) => u.id),
+    status: canonicalStatus(textOf(f[PF.status])),
+    leaveType: textOf(f[PF.leaveType]),
+  };
+}
+const periodView = ({ id, start, end, startHalf, endHalf }) => ({ id, start, end, startHalf, endHalf });
+const daysOfPeriods = (periods) => periods.flatMap(entitlements.periodDays).sort((a, b) => a.date.localeCompare(b.date));
+// Requests built from Leave periods rows alone (no Leave requests call), through the rows'
+// Applicant, Status and Leave Type lookups: enough for calendars and "also away".
+function requestsFromPeriods(periodRows) {
+  const byRequest = new Map();
+  for (const row of periodRows) {
+    const p = normalizePeriod(row);
+    const id = p.requestIds[0];
+    if (!id || !p.start) continue;
+    if (!byRequest.has(id)) {
+      byRequest.set(id, { id, applicants: p.applicants, applicantIds: p.applicantIds, approverIds: [],
+        leaveType: p.leaveType, status: p.status, periods: [] });
+    }
+    byRequest.get(id).periods.push(periodView(p));
+  }
+  return [...byRequest.values()].map((r) => {
+    const dayList = daysOfPeriods(r.periods);
+    return { ...r, dayList, start: dayList[0]?.date || '', end: dayList.at(-1)?.date || '' };
+  }).filter((r) => r.dayList.length);
+}
+// A request's days for the browser (no record IDs).
+const dayView = (r) => r.dayList.map(({ date, part }) => ({ date, part }));
+
+// periodById: Leave periods rows already read (normalizePeriod), by record ID.
+function normalizeRecord(r, periodById = new Map()) {
   const f = r.fields || {};
   const applicants = usersOf(f[F.applicant]);
+  // A request's dates are its Leave periods rows only.
+  const periods = linkIdsOf(f[F.periods]).map((id) => periodById.get(id)).filter((p) => p && p.start).map(periodView);
+  const dayList = daysOfPeriods(periods);
   return {
     id: r.record_id,
     applicants,
     applicantIds: applicants.map((u) => u.id),
     approverIds: [], // filled from the Employees table where needed
     leaveType: textOf(f[F.leaveType]),
-    start: dateOf(f[F.startDate]),
-    end: dateOf(f[F.endDate]) || dateOf(f[F.startDate]),
-    startHalf: textOf(f[F.startHalf]),
-    endHalf: textOf(f[F.endHalf]),
+    periods, // [{ id (Leave periods row), start, end, startHalf, endHalf }]
+    dayList, // the days they cover: [{ date, part }]
+    start: dayList[0]?.date || '',
+    end: dayList.at(-1)?.date || '',
     status: canonicalStatus(textOf(f[F.status])),
     reason: textOf(f[F.reason]),
     remarks: textOf(f[F.remarks]),
@@ -324,11 +434,11 @@ async function leaveAttachment(session, recordId, index, res) {
     r = theirs.find((x) => x.id === recordId);
   }
   const a = r?.attachments?.[index];
-  if (!a) return sendJson(res, 404, { error: 'Attachment not found.' });
+  if (!a) return sendJson(res, 404, { error: tr('srv.attachNotFound') });
   const src = a.url || `${LARK_HOST}/open-apis/drive/v1/medias/${encodeURIComponent(a.token)}/download`;
-  if (!src.startsWith(LARK_HOST + '/')) return sendJson(res, 502, { error: 'Unexpected attachment address.' });
+  if (!src.startsWith(LARK_HOST + '/')) return sendJson(res, 502, { error: tr('srv.attachBadAddress') });
   const up = await fetch(src, { headers: { Authorization: `Bearer ${token}` } });
-  if (!up.ok || !up.body) return sendJson(res, 502, { error: `Lark refused the download (HTTP ${up.status}).` });
+  if (!up.ok || !up.body) return sendJson(res, 502, { error: tr('srv.attachRefused', { status: up.status }) });
   const type = a.type || up.headers.get('content-type') || 'application/octet-stream';
   const inline = INLINE_TYPES.test(type);
   res.writeHead(200, {
@@ -450,6 +560,7 @@ async function loadMyEntitlements(token, me) {
       // blank): for Validity (months) from each allocation date.
       expiresOn: /end/i.test(textOf(f[NF.expiresOn])) ? 'endDate' : 'validity',
       requiresAttachment: /^\s*yes\s*$/i.test(textOf(f[NF.requiresAttachment])),
+      nameZh: textOf(f[NF.chineseName]).trim(),
       start: dateOf(f[NF.startDate]),
       end: dateOf(f[NF.endDate]),
     };
@@ -482,36 +593,61 @@ const longestValidityOf = (ents) =>
 const knownValidity = new Map();
 const guessCutoff = (me) => requestsCutoff(knownValidity.get(me) || LEAVE_CFG.allocationValidityMonths);
 
-// opts.from: earliest End date to include (default: the remembered cut-off).
-// opts.before: include only End dates before this date (used to fetch a missing gap only).
+// Request rows -> requests with their days. Leave periods rows already read (from a search)
+// are reused; any other periods of those requests are read by ID in one call.
+async function withPeriods(token, requestRows, periodRows = [], cacheOpts) {
+  await resolvePeriodFields(token);
+  const byId = new Map(periodRows.map((row) => [row.record_id, normalizePeriod(row)]));
+  const missing = requestRows.flatMap((r) => linkIdsOf(r.fields?.[F.periods])).filter((id) => !byId.has(id));
+  for (const row of await getRecords(token, PERIODS_TABLE_ID, missing, cacheOpts)) byId.set(row.record_id, normalizePeriod(row));
+  return requestRows.map((r) => normalizeRecord(r, byId));
+}
+
+// Leave periods rows of these people overlapping [from, to] (either end optional; a period
+// overlaps when it starts on or before `to` and ends on or after `from`), found through the
+// Applicant lookup and the dates, so only their own leave is read.
+async function searchPeriods(token, applicantIds, { from, to, statuses }, label, cacheOpts) {
+  await Promise.all([resolvePeriodFields(token), statuses && listLeaveFields(token)]);
+  const day = (d) => ['ExactDate', String(leave.dateToMs(d, TZ))];
+  const conditions = [];
+  if (from) conditions.push({ field_name: PF.end, operator: 'isGreater', value: day(entitlements.addDays(from, -1)) });
+  if (to) conditions.push({ field_name: PF.start, operator: 'isLess', value: day(entitlements.addDays(to, 1)) });
+  const groups = [anyOf(applicantIds.map((id) => is(PF.applicant, id)))];
+  if (conditions.length) groups.push({ conjunction: 'and', conditions });
+  // Status through the lookup. If Lark refuses that filter, search without it (once logged)
+  // and keep the statuses here instead.
+  if (statuses && !statusFilterRefused) groups.push(anyOf(statuses.map((st) => is(PF.status, baseStatus(st)))));
+  const keep = (row) => {
+    const p = normalizePeriod(row);
+    return p.applicantIds.some((id) => applicantIds.includes(id)) && (!from || p.end >= from) && (!to || p.start <= to)
+      && (!statuses || statuses.includes(p.status));
+  };
+  let rows;
+  try {
+    rows = await searchRecords(token, PERIODS_TABLE_ID, allOf(...groups), label, keep, cacheOpts);
+  } catch (err) {
+    if (!statuses || statusFilterRefused || !/code=1254018/.test(err.message)) throw err;
+    statusFilterRefused = true;
+    console.error('[periods] Lark refused the Status filter on Leave periods; filtering statuses in the app instead.');
+    return searchPeriods(token, applicantIds, { from, to, statuses }, label, cacheOpts);
+  }
+  return rows.filter(keep);
+}
+let statusFilterRefused = false;
+
+// My requests with leave on or after `from` (default: the remembered cut-off), found through
+// my Leave periods rows. opts.before: only leave before this date (used to fetch a missing gap).
+// Requests ending before the cut-off are left out (see requestsCutoff).
 async function loadMyRequests(token, me, opts = {}) {
-  await listLeaveFields(token); // the Base's own field spellings, before building the filter
+  await Promise.all([listLeaveFields(token), resolvePeriodFields(token)]); // the Base's own spellings, before the filter
   const from = opts.from || guessCutoff(me);
   const before = opts.before;
-  const day = (d) => ['ExactDate', String(leave.dateToMs(d, TZ))];
-  const filter = before
-    ? allOf(
-      anyOf([is(F.applicant, me)]),
-      { conjunction: 'and', conditions: [
-        { field_name: F.endDate, operator: 'isGreater', value: day(entitlements.addDays(from, -1)) },
-        { field_name: F.endDate, operator: 'isLess', value: day(before) },
-      ] },
-    )
-    : allOf(
-      anyOf([is(F.applicant, me)]),
-      anyOf([
-        { field_name: F.endDate, operator: 'isGreater', value: day(entitlements.addDays(from, -1)) },
-        { field_name: F.endDate, operator: 'isEmpty', value: [] },
-      ]),
-    );
-  const keep = (r) => {
-    const last = r.end || r.start;
-    if (before) return !!last && last >= from && last < before;
-    return !last || last >= from;
-  };
-  const rows = await searchRecords(token, BASE_TABLE_ID, filter, before ? 'requests: mine (older gap)' : 'requests: mine (recent)',
-    (r) => userIn(r.fields?.[F.applicant], [me]) && keep(normalizeRecord(r)));
-  return rows.map(normalizeRecord).filter((r) => r.applicantIds.includes(me) && keep(r));
+  const periodRows = await searchPeriods(token, [me], { from, to: before && entitlements.addDays(before, -1) },
+    before ? 'periods: mine (older gap)' : 'periods: mine (recent)');
+  const ids = periodRows.flatMap((row) => normalizePeriod(row).requestIds);
+  const rows = await getRecords(token, BASE_TABLE_ID, ids);
+  const keep = (r) => (before ? !!r.end && r.end >= from && r.end < before : !r.end || r.end >= from);
+  return (await withPeriods(token, rows, periodRows)).filter((r) => r.applicantIds.includes(me) && keep(r));
 }
 
 // My entitlements and my requests, for balances and checks. Both are read at the same time,
@@ -541,29 +677,29 @@ const canonicalStatus = (name) => CONFIG_STATUSES.find((c) => c.toLowerCase() ==
 let statusOptionNames = new Map(); // canonical -> Base option name, refreshed with the field list
 const baseStatus = (canonical) => statusOptionNames.get(canonical) || canonical;
 
-// range (optional): { from, to } dates; only leave overlapping it is returned (calendar paging).
+// With a range ({ from, to }): leave overlapping it, built from Leave periods rows alone (one
+// call; no remarks or attachments): for calendars.
+// Without a range: whole requests, found by applicant and status in the Leave requests table;
+// their periods are searched at the same time (Leave periods by applicant and status).
+// Requests without Leave periods rows have no dates, so the app leaves them out.
 async function loadRequestsOf(token, applicantIds, statuses, label, range, cacheOpts) {
   if (!applicantIds.length || !statuses.length) return [];
-  await listLeaveFields(token); // field and status spellings, before building the filter
-  const groups = [
-    anyOf(applicantIds.map((id) => is(F.applicant, id))),
-    anyOf(statuses.map((st) => is(F.status, baseStatus(st)))),
-  ];
+  await Promise.all([listLeaveFields(token), resolvePeriodFields(token)]); // spellings, before the filters
   if (range) {
-    // Starts on or before `to`, and ends on or after `from` (or has no end date).
-    const day = (d) => ['ExactDate', String(leave.dateToMs(d, TZ))];
-    groups.push({ conjunction: 'and', conditions: [{ field_name: F.startDate, operator: 'isLess', value: day(entitlements.addDays(range.to, 1)) }] });
-    groups.push(anyOf([
-      { field_name: F.endDate, operator: 'isGreater', value: day(entitlements.addDays(range.from, -1)) },
-      { field_name: F.endDate, operator: 'isEmpty', value: [] },
-    ]));
+    const periodRows = await searchPeriods(token, applicantIds, { ...range, statuses }, label + ' (periods)', cacheOpts);
+    return requestsFromPeriods(periodRows).filter((r) => r.applicantIds.some((id) => applicantIds.includes(id)) && statuses.includes(r.status));
   }
-  const inRange = (r) => !range || (r.start && r.start <= range.to && (r.end || r.start) >= range.from);
-  const rows = await searchRecords(token, BASE_TABLE_ID, allOf(...groups), label, (r) => {
-    const n = normalizeRecord(r);
-    return userIn(r.fields?.[F.applicant], applicantIds) && statuses.includes(n.status) && inRange(n);
-  }, cacheOpts);
-  return rows.map(normalizeRecord).filter((r) => r.applicantIds.some((id) => applicantIds.includes(id)) && statuses.includes(r.status) && inRange(r));
+  const [rows, periodRows] = await Promise.all([
+    searchRecords(token, BASE_TABLE_ID, allOf(
+      anyOf(applicantIds.map((id) => is(F.applicant, id))),
+      anyOf(statuses.map((st) => is(F.status, baseStatus(st)))),
+    ), label, (r) => userIn(r.fields?.[F.applicant], applicantIds) && statuses.includes(canonicalStatus(textOf(r.fields?.[F.status]))),
+    cacheOpts),
+    // Usually all their periods; any missing (e.g. a status just changed) are read by ID after.
+    searchPeriods(token, applicantIds, { statuses }, label + ' (periods)', cacheOpts).catch(() => []),
+  ]);
+  return (await withPeriods(token, rows, periodRows, cacheOpts))
+    .filter((r) => r.dayList.length && r.applicantIds.some((id) => applicantIds.includes(id)) && statuses.includes(r.status));
 }
 
 // Just my own requests, with status info: enough to check or submit a request.
@@ -573,6 +709,12 @@ async function loadRequestsOf(token, applicantIds, statuses, label, range, cache
 async function loadMyLeaveData(session) {
   const [info, { ents, records }] = await Promise.all([loadStatusInfo(session.token), loadMine(session.token, session.openId)]);
   return { ...info, leaveTypes: entitledTypes(ents, info.leaveTypes), records, ents };
+}
+// Leave type -> its Chinese name, from my Leave entitlements rows (optional column).
+function typeLabelsOf(ents) {
+  const out = {};
+  for (const e of ents) if (e.leaveType && e.nameZh && !out[e.leaveType]) out[e.leaveType] = e.nameZh;
+  return out;
 }
 function entitledTypes(ents, fieldOrder = []) {
   const mine = [...new Set(ents.map((e) => e.leaveType).filter(Boolean))];
@@ -590,16 +732,54 @@ async function loadStatusInfo(token) {
 }
 
 
-// Public Holidays table: rows of title + date range -> { 'YYYY-MM-DD': title } for every
-// day in each range. Cached briefly: holidays rarely change and several endpoints need them.
+// Public Holidays table: rows of title + date range -> { 'YYYY-MM-DD': [titles] } for every
+// day in each range (several holidays can fall on one day). Cached briefly: holidays rarely change and several endpoints need them.
 const HF = { ...LEAVE_CFG.holidayFields };
-const HOLIDAY_CACHE_MS = 5 * 60 * 1000;
-let holidayCache = { map: null, at: 0 };
+// Holidays rarely change, and reading them is slow, so:
+// - only holidays starting from 1 Jan last year to 31 Dec next year are read, and only the four
+//   fields the app shows (not the table's other columns);
+// - an answer up to HOLIDAY_FRESH_MS old is used as is; up to HOLIDAY_KEEP_MS old it is used at
+//   once and refreshed in the background, so pages don't wait for it.
+const HOLIDAY_FRESH_MS = 30 * 60 * 1000;
+const HOLIDAY_KEEP_MS = 24 * 60 * 60 * 1000;
+let holidayCache = { map: null, at: 0, refreshing: null };
 async function loadHolidays(token) {
   if (!HOLIDAYS_TABLE_ID) throw new Error('Set LARK_BASE_PUBLIC_HOLIDAYS_TABLE_ID in .env and restart.');
-  if (holidayCache.map && Date.now() - holidayCache.at < HOLIDAY_CACHE_MS) return holidayCache.map;
-  const [rows] = await Promise.all([listTableRecords(token, HOLIDAYS_TABLE_ID),
-    resolveTableFields(token, HOLIDAYS_TABLE_ID, HF, LEAVE_CFG.holidayFields, 'Public Holidays')]);
+  const age = holidayCache.map ? Date.now() - holidayCache.at : Infinity;
+  if (age < HOLIDAY_FRESH_MS) return holidayCache.map;
+  if (!holidayCache.refreshing) {
+    holidayCache.refreshing = readHolidays(token)
+      .then((map) => { holidayCache = { map, at: Date.now(), refreshing: null }; return map; },
+        (err) => { holidayCache.refreshing = null; throw err; });
+  }
+  if (age < HOLIDAY_KEEP_MS) {
+    waitUntil(holidayCache.refreshing.catch((e) => console.error('Refreshing public holidays failed:', e.message)));
+    return holidayCache.map;
+  }
+  return holidayCache.refreshing;
+}
+async function readHolidays(token) {
+  await resolveTableFields(token, HOLIDAYS_TABLE_ID, HF, LEAVE_CFG.holidayFields, 'Public Holidays');
+  const year = Number(leave.todayIn(TZ).slice(0, 4));
+  const day = (d) => ['ExactDate', String(leave.dateToMs(d, TZ))];
+  const filter = { conjunction: 'and', conditions: [
+    { field_name: HF.startDate, operator: 'isGreater', value: day(`${year - 2}-12-31`) },
+    { field_name: HF.startDate, operator: 'isLess', value: day(`${year + 2}-01-01`) },
+  ] };
+  // Only columns the table has (a missing optional one, e.g. Title, would fail the whole read).
+  const absent = missingFields.get('Public Holidays') || [];
+  const fieldNames = [HF.label, HF.title, HF.startDate, HF.endDate].filter((n) => !absent.includes(n));
+  const rows = [];
+  let pageToken;
+  do {
+    const params = new URLSearchParams({ page_size: '500' });
+    if (pageToken) params.set('page_token', pageToken);
+    const json = await larkFetch(baseTablePath(`records/search?${params}`, HOLIDAYS_TABLE_ID), {
+      method: 'POST', token, body: { filter, field_names: fieldNames, automatic_fields: false },
+    });
+    rows.push(...(json.data.items || []));
+    pageToken = json.data.has_more ? json.data.page_token : undefined;
+  } while (pageToken);
   const map = {};
   for (const r of rows) {
     const f = r.fields || {};
@@ -607,9 +787,8 @@ async function loadHolidays(token) {
     const start = dateOf(f[HF.startDate]);
     const end = dateOf(f[HF.endDate]) || start;
     if (!start || end < start) continue;
-    for (let d = start; d <= end; d = entitlements.addDays(d, 1)) map[d] = map[d] ? `${map[d]} / ${title}` : title || 'Public holiday';
+    for (let d = start; d <= end; d = entitlements.addDays(d, 1)) (map[d] ||= []).push(title || 'Public holiday');
   }
-  holidayCache = { map, at: Date.now() };
   return map;
 }
 
@@ -624,7 +803,7 @@ function plannedLeaves(requests, today) {
     const days = entitlements.leaveDays(r).filter((d) => d.date > today).reduce((s, d) => s + d.portion, 0);
     if (!days) continue;
     byStatus.set(r.status, (byStatus.get(r.status) || 0) + days);
-    list.push({ start: r.start, end: r.end, startHalf: r.startHalf, endHalf: r.endHalf, status: r.status, days });
+    list.push({ start: r.start, end: r.end, dayList: dayView(r), status: r.status, days });
   }
   return {
     total: [...byStatus.values()].reduce((s, x) => s + x, 0),
@@ -642,6 +821,7 @@ async function leaveBalance(session) {
   return {
     today,
     validityMonths: LEAVE_CFG.allocationValidityMonths,
+    typeLabels: typeLabelsOf(myEnts),
     types: types.map((t) => {
       const typeEnts = myEnts.filter((e) => e.leaveType === t).sort((a, b) => a.workYear - b.workYear);
       const b = entitlements.leaveTypeBalance(typeEnts, myReqs.filter((r) => r.leaveType === t), {
@@ -694,7 +874,7 @@ function projectedBalances(userId, ents, records, date) {
 }
 
 async function leaveProjection(session, date) {
-  if (!entitlements.isDate(date)) return { status: 400, body: { error: 'Give a date as YYYY-MM-DD.' } };
+  if (!entitlements.isDate(date)) return { status: 400, body: { error: tr('srv.dateFormat') } };
   const { ents, records } = await loadMine(session.token, session.openId);
   return { status: 200, body: { date, today: leave.todayIn(TZ), balances: projectedBalances(session.openId, ents, records, date) } };
 }
@@ -725,7 +905,7 @@ async function leaveApplyData(session) {
     .map((r) => ({
       who: me, name: 'You', mine: true,
       id: r.id, leaveType: r.leaveType, status: r.status, reason: r.reason,
-      start: r.start, end: r.end, startHalf: r.startHalf, endHalf: r.endHalf,
+      start: r.start, end: r.end, dayList: dayView(r),
       pending: LEAVE_CFG.pendingStatuses.includes(r.status),
       days: entitlements.leaveDays(r).reduce((t, x) => t + x.portion, 0),
       actions: myActions(r, d, today).filter((a) => a === 'withdraw' || a === 'request_cancel'),
@@ -734,13 +914,14 @@ async function leaveApplyData(session) {
     today,
     me: { name: session.name },
     leaveTypes: d.leaveTypes,
+    typeLabels: typeLabelsOf(ents),
     rules: { validityMonths: LEAVE_CFG.allocationValidityMonths },
     holidays,
     balances: balancesFor(me, ents, d.records, today),
     myEvents,
     // For /apply?edit=<id>
     editable: d.records.filter((r) => myActions(r, d, today).includes('resubmit'))
-      .map(({ id, leaveType, start, end, startHalf, endHalf, reason }) => ({ id, leaveType, start, end, startHalf, endHalf, reason })),
+      .map((r) => ({ id: r.id, leaveType: r.leaveType, start: r.start, dayList: dayView(r), reason: r.reason })),
   };
 }
 
@@ -751,7 +932,7 @@ async function leaveCalendar(session, q) {
   const { token, openId: me } = session;
   const from = String(q.get('from') || ''), to = String(q.get('to') || '');
   if (!entitlements.isDate(from) || !entitlements.isDate(to) || to < from || entitlements.addMonths(from, 4) < to) {
-    return { status: 400, body: { error: 'Give from and to as YYYY-MM-DD, at most 4 months apart.' } };
+    return { status: 400, body: { error: tr('srv.rangeFormat') } };
   }
   // fresh=1: wait for current data (the page asks this when the first answer was an old copy).
   const fresh = q.get('fresh') === '1';
@@ -769,7 +950,7 @@ async function leaveCalendar(session, q) {
     const showType = mine || (!!p && p.approverIds.includes(me));
     return {
       id: r.id, who, mine, name: mine ? 'You' : p?.name || r.applicants[0]?.name || '',
-      start: r.start, end: r.end, startHalf: r.startHalf, endHalf: r.endHalf, status: r.status,
+      start: r.start, end: r.end, dayList: dayView(r), status: r.status,
       ...(showType ? { leaveType: r.leaveType } : {}),
     };
   });
@@ -779,13 +960,21 @@ async function leaveCalendar(session, q) {
 const sgNow = () => new Intl.DateTimeFormat('en-CA', { timeZone: TZ, dateStyle: 'short', timeStyle: 'short', hour12: false }).format(new Date());
 const appendLog = (existing, line) => (existing ? existing + '\n' : '') + `[${sgNow()}] ${line}`;
 
+// The chosen days: [{ date: 'YYYY-MM-DD', part: 'full' | 'AM' | 'PM' }], one per date, in order.
+const MAX_REQUEST_DAYS = 366;
 function cleanRequest(b) {
+  const parts = new Map();
+  for (const x of (Array.isArray(b.days) ? b.days : []).slice(0, MAX_REQUEST_DAYS + 1)) {
+    const date = String(x?.date || '');
+    if (entitlements.isDate(date)) parts.set(date, x.part === 'AM' || x.part === 'PM' ? x.part : 'full');
+  }
+  const dayList = [...parts].sort((a, b) => a[0].localeCompare(b[0])).map(([date, part]) => ({ date, part }));
   return {
     leaveType: String(b.leaveType || ''),
-    start: String(b.start || ''),
-    end: String(b.end || b.start || ''),
-    startHalf: b.startHalf === 'PM' ? 'PM' : 'AM',
-    endHalf: b.endHalf === 'AM' ? 'AM' : 'PM',
+    dayList,
+    start: dayList[0]?.date || '',
+    end: dayList.at(-1)?.date || '',
+    tooMany: dayList.length > MAX_REQUEST_DAYS,
     reason: String(b.reason || '').slice(0, 2000),
     hasAttachment: !!b.hasAttachment, // check: a file is chosen (submit sets it from the upload)
   };
@@ -798,9 +987,14 @@ function displayStatus(r, d, today) {
   return r.status || '(none)';
 }
 
+// One of my requests for the browser: no file tokens or day row IDs.
 function requestView(r, d, today) {
-  const days = entitlements.leaveDays(r);
-  return { ...r, days: days.reduce((t, x) => t + x.portion, 0), displayStatus: displayStatus(r, d, today) };
+  const { dayList, periods, attachments, approverIds, ...rest } = r;
+  return {
+    ...rest, dayList: dayView(r),
+    attachments: attachments.map((a, i) => ({ name: a.name, size: a.size, href: `/api/leave/attachment?id=${encodeURIComponent(r.id)}&i=${i}` })),
+    days: entitlements.leaveDays(r).reduce((t, x) => t + x.portion, 0), displayStatus: displayStatus(r, d, today),
+  };
 }
 
 function myActions(r, d, today) {
@@ -844,14 +1038,13 @@ async function leaveApprovals(session) {
   const { token, openId: me } = session;
   // Round 1: who lists me as an approver (also answers "am I an approver?"), statuses, holidays.
   const [reports, info, holidays] = await Promise.all([loadMyReports(token, me), loadStatusInfo(token), loadHolidays(token)]);
-  if (!reports.length) return { status: 403, body: { error: 'Leave approvals is only for approvers.' } };
+  if (!reports.length) return { status: 403, body: { error: tr('srv.approversOnly') } };
   const today = leave.todayIn(TZ);
   // Round 2: requests waiting for a decision (all of them), and the team for "also away".
   const awaiting = [info.statusKeys.pending, info.statusKeys.cancellationPending].filter(Boolean);
-  const [rows, team, mine] = await Promise.all([
+  const [rows, team] = await Promise.all([
     loadRequestsOf(token, reports.map((e) => e.userId), awaiting, 'requests: waiting for me'),
     teamEmployees(session),
-    loadMyRequests(token, me),
   ]);
   const records = rows.map((r) => ({ ...r, approverIds: reports.find((e) => r.applicantIds.includes(e.userId))?.approverIds || [] }));
   const d = { ...info, records };
@@ -864,21 +1057,22 @@ async function leaveApprovals(session) {
   let away = [];
   if (pending.length) {
     const range = { from: pending.map((r) => r.start).sort()[0], to: pending.map((r) => r.end || r.start).sort().at(-1) };
-    const others = team.filter((e) => e.userId !== me).map((e) => e.userId);
-    away = [
-      ...await loadRequestsOf(token, others, approvedStatuses, 'requests: team approved in range', range, { stale: STALE_MS }),
-      ...mine.filter((r) => approvedStatuses.includes(r.status)),
-    ];
+    const people = [...new Set([...team.map((e) => e.userId), me])];
+    away = await loadRequestsOf(token, people, approvedStatuses, 'requests: team approved in range', range, { stale: STALE_MS });
   }
   const nameOf = (r) => (r.applicantIds.includes(me) ? 'You'
     : team.find((e) => r.applicantIds.includes(e.userId))?.name || r.applicants.map((u) => u.name).join(', '));
-  const overlaps = (a, b) => a.start <= (b.end || b.start) && b.start <= (a.end || a.start);
+  // Away at the same time: a day in common, to the half day.
+  const overlaps = (a, b) => {
+    const mine = new Map(entitlements.leaveDays(b).map((x) => [x.date, x]));
+    return entitlements.leaveDays(a).some((x) => { const m = mine.get(x.date); return m && ((m.am && x.am) || (m.pm && x.pm)); });
+  };
 
   const queue = pending.map((r) => ({
     id: r.id,
     name: nameOf(r),
     leaveType: r.leaveType,
-    start: r.start, end: r.end, startHalf: r.startHalf, endHalf: r.endHalf,
+    start: r.start, end: r.end, dayList: dayView(r),
     days: entitlements.leaveDays(r).reduce((t, x) => t + x.portion, 0),
     status: r.status,
     kind: r.status === d.statusKeys.cancellationPending ? 'cancellation' : 'application',
@@ -890,7 +1084,7 @@ async function leaveApprovals(session) {
     actions: managerActions(r, d),
     alsoAway: away
       .filter((x) => x.id !== r.id && x.start && overlaps(x, r) && !x.applicantIds.some((id) => r.applicantIds.includes(id)))
-      .map((x) => ({ name: nameOf(x), start: x.start, end: x.end, startHalf: x.startHalf, endHalf: x.endHalf })),
+      .map((x) => ({ name: nameOf(x), start: x.start, end: x.end, dayList: dayView(x) })),
   }));
   return { status: 200, body: { today, holidays, queue } };
 }
@@ -899,7 +1093,23 @@ async function leaveCheck(session, body) {
   const d = await loadMyLeaveData(session);
   const ents = d.ents;
   const today = leave.todayIn(TZ);
-  return entitlements.validateRequest(cleanRequest(body), validationContext(session, d, ents, today, body.recordId || undefined));
+  const v = entitlements.validateRequest(cleanRequest(body), validationContext(session, d, ents, today, body.recordId || undefined));
+  return localizeValidation(v, ents);
+}
+
+// Rule errors come as { rule, key, vars } (entitlements.js): add msg, in the user's language.
+function localizeValidation(v, ents) {
+  const lang = reqLang();
+  const labels = typeLabelsOf(ents);
+  const dates = (list) => list.map((x) => I18N.date(lang, x, 'short')).join(lang === 'zh' ? '、' : ', ');
+  for (const e of v.errors) {
+    const vars = { ...e.vars };
+    if (vars.type !== undefined) vars.type = vars.type ? I18N.typeLabel(lang, vars.type, labels) : tr('val.leaveFallback');
+    if (vars.status) vars.status = I18N.statusInline(lang, vars.status);
+    if (vars.dates) vars.dates = dates(vars.dates);
+    e.msg = tr(e.key, vars);
+  }
+  return v;
 }
 
 async function leaveSubmit(session, body) {
@@ -909,39 +1119,72 @@ async function leaveSubmit(session, body) {
   const att = cleanAttachment(body.attachment);
   if (att.error) return { status: 400, body: { error: att.error } };
   const req = { ...cleanRequest(body), hasAttachment: !!att.file };
+  if (req.tooMany) return { status: 400, body: { error: tr('srv.tooManyDays', { n: MAX_REQUEST_DAYS }) } };
   const mine = d.records.filter((r) => r.applicantIds.includes(session.openId));
   let existing;
   if (body.recordId) {
     existing = mine.find((r) => r.id === body.recordId);
     if (!existing || !myActions(existing, d, today).includes('resubmit')) {
-      return { status: 400, body: { error: 'That request can no longer be edited.' } };
+      return { status: 400, body: { error: tr('srv.noLongerEditable') } };
     }
   }
   const v = entitlements.validateRequest(req, validationContext(session, d, ents, today, existing?.id));
-  if (!v.ok) return { status: 422, body: { error: 'Request not valid.', validation: v } };
+  localizeValidation(v, ents);
+  if (!v.ok) return { status: 422, body: { error: tr('srv.notValid'), validation: v } };
 
+  await resolvePeriodFields(session.token);
   const fields = {
     [F.leaveType]: req.leaveType,
-    [F.startDate]: leave.dateToMs(req.start, TZ),
-    [F.endDate]: leave.dateToMs(req.end, TZ),
-    [F.startHalf]: req.startHalf,
-    [F.endHalf]: req.endHalf,
     [F.reason]: req.reason,
     [F.status]: baseStatus(d.statusKeys.pending),
   };
   // Upload only once the request is valid, so refused requests leave no files behind.
   // One file per request: a new upload replaces any earlier attachment.
   if (att.file) fields[F.attachment] = [{ file_token: await uploadAttachment(session.token, att.file) }];
-  let lark;
+  let recordId;
   if (existing) {
+    // Days first: the request only goes back to Pending approval once its days are right.
+    await syncPeriods(session.token, existing.id, existing.periods, req.dayList);
     fields[F.remarks] = appendLog(existing.remarks, `Resubmitted by ${session.name}`);
-    lark = await updateRecord(session.token, existing.id, fields);
+    await updateRecord(session.token, existing.id, fields);
+    recordId = existing.id;
   } else {
     fields[F.applicant] = [{ id: session.openId }];
-    lark = await createRecord(session.token, fields);
+    recordId = (await createRecord(session.token, fields))?.data?.record?.record_id;
+    try {
+      await syncPeriods(session.token, recordId, [], req.dayList);
+    } catch (err) {
+      // Its days couldn't be saved: close the request (kept as history, never deleted), then report it.
+      await updateRecord(session.token, recordId, {
+        [F.status]: baseStatus(d.statusKeys.cancelled),
+        [F.cancelReason]: appendLog('', 'Not submitted: saving its days failed'),
+      }).catch((e) => console.error('Closing the request after its days failed:', e.message));
+      throw err;
+    }
   }
   // Only the record ID goes back: Lark's response includes people's emails.
-  return { status: 200, body: { ok: true, validation: v, recordId: lark?.data?.record?.record_id } };
+  return { status: 200, body: { ok: true, validation: v, recordId } };
+}
+
+// Make a request's Leave periods rows cover exactly the days in `wantDays` ([{ date, part }]):
+// periods already right are kept, others are rewritten in place, extra ones are added, and
+// ones no longer needed are unlinked from the request (never deleted).
+async function syncPeriods(token, requestId, have, wantDays) {
+  const key = (p) => `${p.start}|${p.end}|${p.startHalf}|${p.endHalf}`;
+  const want = entitlements.dayRuns(wantDays);
+  const haveKeys = new Set(have.map(key));
+  const wantKeys = new Set(want.map(key));
+  const spare = have.filter((p) => p.id && !wantKeys.has(key(p)));
+  const missing = want.filter((p) => !haveKeys.has(key(p)));
+  const fields = (p) => ({
+    [PF.start]: leave.dateToMs(p.start, TZ), [PF.end]: leave.dateToMs(p.end, TZ),
+    [PF.startHalf]: HALVES[p.startHalf], [PF.endHalf]: HALVES[p.endHalf],
+  });
+  const change = missing.slice(0, spare.length).map((p, i) => ({ record_id: spare[i].id, fields: fields(p) }));
+  const add = missing.slice(spare.length).map((p) => ({ fields: { [PF.request]: [requestId], ...fields(p) } }));
+  const unlink = spare.slice(missing.length).map((p) => ({ record_id: p.id, fields: { [PF.request]: [] } }));
+  if (add.length) await batchWrite(token, PERIODS_TABLE_ID, 'batch_create', { records: add });
+  if (change.length || unlink.length) await batchWrite(token, PERIODS_TABLE_ID, 'batch_update', { records: [...change, ...unlink] });
 }
 
 async function leaveAction(session, body) {
@@ -958,7 +1201,7 @@ async function leaveAction(session, body) {
   const d = { ...info, records };
   const today = leave.todayIn(TZ);
   const r = d.records.find((x) => x.id === body.recordId);
-  if (!r) return { status: 404, body: { error: 'Request not found.' } };
+  if (!r) return { status: 404, body: { error: tr('srv.requestNotFound') } };
   const action = String(body.action || '');
   const remarks = String(body.remarks || '').trim().slice(0, 1000);
   const S = d.statusKeys;
@@ -967,13 +1210,14 @@ async function leaveAction(session, body) {
   const isApprover = r.approverIds.includes(session.openId) && !isMine;
   const allowed = [...(isMine ? myActions(r, d, today) : []), ...(isApprover ? managerActions(r, d) : [])];
   if (!allowed.includes(action) || action === 'resubmit') {
-    return { status: 403, body: { error: `You can't ${action.replace('_', ' ')} this request (status: ${r.status}).` } };
+    return { status: 403, body: { error: tr('srv.actionNotAllowed', {
+      raw: action.replace('_', ' '), label: tr('action.' + action), status: I18N.statusLabel(reqLang(), r.status) }) } };
   }
   if ((action === 'withdraw' || action === 'request_cancel') && !remarks) {
-    return { status: 400, body: { error: 'Give a reason for the cancellation.' } };
+    return { status: 400, body: { error: tr('srv.cancelReasonRequired') } };
   }
   if ((action === 'reject' || action === 'return') && !remarks) {
-    return { status: 400, body: { error: 'Give a reason.' } };
+    return { status: 400, body: { error: tr('srv.reasonRequired') } };
   }
   const note = remarks ? `: ${remarks}` : '';
   const fields = {};
@@ -1088,6 +1332,13 @@ function openSession(value) {
     return null; // tampered, from another secret, or malformed
   }
 }
+// Lark errors that mean the user's token can't be used as it is (missing permission,
+// invalid or expired): the session is dropped and the page signs in again.
+const REAUTH_CODES = new Set([99991679, 99991668, 99991677, 99991663, 99991664]);
+const clearSessionCookie = (req) => {
+  const secure = req.headers['x-forwarded-proto'] === 'https' || req.socket.encrypted ? '; Secure' : '';
+  return `${SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secure}`;
+};
 function getSession(req) {
   const match = new RegExp(`(?:^|;\\s*)${SESSION_COOKIE}=([^;]+)`).exec(req.headers.cookie || '');
   const s = match && openSession(match[1]);
@@ -1118,21 +1369,26 @@ function handler(req, res) {
     if (u.pathname === '/api/index' || u.pathname === '/api') u.pathname = '/api/' + p.replace(/^\/+/, '');
     req.url = u.pathname + u.search;
   }
-  const stats = { calls: 0, slowest: 0, start: Date.now() };
+  const stats = { calls: 0, slowest: 0, start: Date.now(), lang: I18N.langOf(req.headers['accept-language']) };
   if (req.url.startsWith('/api/leave/')) {
     res.on('finish', () => console.log(`${req.method} ${req.url.split('?')[0]} ${res.statusCode} ${Date.now() - stats.start}ms, ${stats.calls} Lark calls` +
-      (stats.calls ? ` (slowest ${stats.slowest}ms)` : '')));
+      (stats.calls ? ` (slowest ${stats.slowest}ms${stats.slowestCall ? `: ${stats.slowestCall}` : ''})` : '')));
   }
   return callStats.run(stats, () => handle(req, res));
 }
 module.exports = handler;
+// For unit tests only (test/): helpers with no Lark access of their own.
+module.exports._internal = {
+  cleanRequest, linkIdsOf, normalizePeriod, normalizeRecord, requestsFromPeriods, syncPeriods,
+  maskLarkIds, callLabel, PF, F,
+};
 
 async function handle(req, res) {
   const url = new URL(req.url, 'http://local');
 
   if (url.pathname === '/api/session') {
     const session = getSession(req);
-    if (!session) return sendJson(res, 401, { error: 'Not signed in' });
+    if (!session) return sendJson(res, 401, { error: tr('srv.notSignedIn') });
     // isApprover decides whether the Approvals tab is shown (the page itself also checks).
     let isApprover = false;
     try { isApprover = await isApproverNow(session.token, session.openId); } catch (e) { console.error(e.message); }
@@ -1145,7 +1401,7 @@ async function handle(req, res) {
 
   if (url.pathname === '/api/user') {
     const code = url.searchParams.get('code');
-    if (!code) return sendJson(res, 400, { error: 'Missing code' });
+    if (!code) return sendJson(res, 400, { error: tr('srv.missingCode') });
     try {
       const { user, token, expiresAt, scope } = await getUserFromCode(code);
       console.log(`Signed in: ${user.open_id} (scopes: ${scope})`);
@@ -1172,7 +1428,7 @@ async function handle(req, res) {
       return sendJson(res, 500, { error: 'Set LARK_BASE_APP_TOKEN and LARK_BASE_TABLE_ID in .env and restart.' });
     }
     const session = getSession(req);
-    if (!session) return sendJson(res, 401, { error: 'Not signed in (or session expired). Reopen the app in Lark.' });
+    if (!session) return sendJson(res, 401, { error: tr('srv.sessionExpired') });
     try {
       if (url.pathname === '/api/leave/projection' && req.method === 'GET') {
         const out = await leaveProjection(session, url.searchParams.get('date') || '');
@@ -1198,17 +1454,22 @@ async function handle(req, res) {
       if (url.pathname === '/api/leave/state' && req.method === 'GET') {
         return sendJson(res, 200, await leaveState(session));
       }
-      if (req.method !== 'POST') return sendJson(res, 405, { error: 'Method not allowed' });
+      if (req.method !== 'POST') return sendJson(res, 405, { error: tr('srv.methodNotAllowed') });
       // Submit can carry one attachment (3 MB, base64-encoded in the JSON).
       const body = await readJsonBody(req, url.pathname === '/api/leave/submit' ? 4.5 * 1000 * 1000 : undefined);
       if (url.pathname === '/api/leave/check') return sendJson(res, 200, await leaveCheck(session, body));
       const handler = { '/api/leave/submit': leaveSubmit, '/api/leave/action': leaveAction }[url.pathname];
-      if (!handler) return sendJson(res, 404, { error: 'Not found' });
+      if (!handler) return sendJson(res, 404, { error: tr('srv.notFound') });
       const out = await handler(session, body);
       return sendJson(res, out.status, out.body);
     } catch (err) {
       if (err.message === 'Request body too large') {
-        return sendJson(res, 413, { error: 'The request is too large. Attachments can be up to 3 MB.' });
+        return sendJson(res, 413, { error: tr('srv.tooLarge') });
+      }
+      if (REAUTH_CODES.has(err.larkCode)) {
+        console.error(`[session] Lark refused the user's token (code ${err.larkCode}); asking the page to sign in again.`);
+        res.setHeader('Set-Cookie', clearSessionCookie(req));
+        return sendJson(res, 401, { error: tr('srv.reauth'), reauth: true });
       }
       console.error(err);
       return sendJson(res, 500, { error: err.message });
@@ -1225,6 +1486,7 @@ async function handle(req, res) {
     '/calendar.js': ['calendar.js', 'text/javascript; charset=utf-8'],
     '/calendar.css': ['calendar.css', 'text/css; charset=utf-8'],
     '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
+    '/i18n.js': ['i18n.js', 'text/javascript; charset=utf-8'],
     '/app.css': ['app.css', 'text/css; charset=utf-8'],
   };
   if (files[url.pathname]) {

@@ -20,6 +20,9 @@
 .cell.sel-edge { box-shadow: inset 0 0 0 2px var(--accent); }
 .cell .top { display: flex; align-items: baseline; gap: 6px; font-size: 13px; min-width: 0; }
 .cell .hol { font-size: 11px; color: #ad6800; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+/* Several public holidays on one day: one row each, in a box under the date. */
+.cell .hols { margin-top: 2px; padding: 1px 4px; border: 1px solid #f0d9a8; border-radius: 4px; background: #fffbf0; }
+.cell .hols div { font-size: 11px; line-height: 13px; color: #ad6800; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .bar { pointer-events: none; z-index: 1; margin: 1px 2px; padding: 1px 6px; font-size: 12px; line-height: 18px; border-radius: 4px;
        white-space: nowrap; overflow: hidden; text-overflow: ellipsis; background: #e8ecf3; border: 1px solid #c9d1de; color: #1f2329; }
 .bar.mine { background: #dbe7ff; border-color: var(--accent); }

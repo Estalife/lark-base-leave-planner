@@ -8,21 +8,34 @@
     "startDate": "Start date",
     "endDate": "End date"
   },
-  "_fields": "Field names in the Leave requests table. Matched ignoring capitalisation and spacing; the app reads and writes the Base's own spelling. reason = the applicant's remarks (Application remarks); remarks = approver's notes on the application; cancelReason = the applicant's cancellation reason; cancelDecision = approver's notes on the cancellation.",
+  "_fields": "Field names in the Leave requests table. A request's dates are its Leave periods rows (fields.periods links to them). Matched ignoring capitalisation and spacing; the app reads and writes the Base's own spelling. reason = the applicant's remarks (Application remarks); remarks = approver's notes on the application; cancelReason = the applicant's cancellation reason; cancelDecision = approver's notes on the cancellation.",
   "fields": {
     "applicant": "Applicant",
     "leaveType": "Leave type",
-    "startDate": "Start date",
-    "endDate": "End date",
-    "startHalf": "Start AM/PM",
-    "endHalf": "End AM/PM",
     "status": "Status",
     "reason": "Application remarks",
     "approvedAt": "Approved at",
     "remarks": "Application approval/rejection remarks",
     "cancelReason": "Cancellation remarks",
     "cancelDecision": "Cancellation approval/rejection remarks",
-    "attachment": "Application attachment"
+    "attachment": "Application attachment",
+    "periods": "Leave Periods"
+  },
+  "_leavePeriodFields": "Field names in the Leave periods table (LARK_BASE_LEAVE_PERIODS_TABLE_ID): one row per run of back-to-back leave days of a request. request = the link to its Leave Requests row (two-way; its other side is fields.periods). start and end = the first and last day; startHalf = 'PM' when the first day is afternoon only, endHalf = 'AM' when the last day is morning only (option names in halves). applicant, status and leaveType are lookups through the link, used to find leave by person, date and status.",
+  "leavePeriodFields": {
+    "request": "Leave Request",
+    "start": "Leave Period Start",
+    "end": "Leave Period End",
+    "startHalf": "Start AM/PM",
+    "endHalf": "End AM/PM",
+    "applicant": "Applicant",
+    "status": "Status",
+    "leaveType": "Leave Type"
+  },
+  "_halves": "Start AM/PM and End AM/PM option names in the Leave periods table.",
+  "halves": {
+    "AM": "AM",
+    "PM": "PM"
   },
   "_statuses": "Status option names in the Leave requests table. Matched ignoring capitalisation; the app writes the Base's own spelling. Optional ones (Withdrawn, Returned, Taken) switch on when the option exists.",
   "statuses": {
@@ -51,9 +64,10 @@
     "accrualDenominator": "Accrual Denominator",
     "validityMonths": "Validity (months)",
     "expiresOn": "Expires on",
-    "requiresAttachment": "Requires Attachment"
+    "requiresAttachment": "Requires Attachment",
+    "chineseName": "Chinese name"
   },
-  "_entitlementRules": "Expires on (single choice) decides when each allocation stops being in effect: 'Validity (months)' = the Validity (months) on its row, counted from its allocation date (allocationValidityMonths when that cell is blank); 'End Date' = the row's End Date (the last day in effect). Blank Expires on works as 'Validity (months)'. Requires Attachment = 'Yes' means a request of that leave type must carry an attachment; the row whose Start Date to End Date covers the request's start date decides. Leave days are counted as calendar days (same as the Base's Days formula) and are taken from the earliest-expiring allocation in effect on each day. Requests in consumingStatuses use entitlement; pendingStatuses are shown as pending only. A leave type is checked against entitlements only for employees who have a Leave entitlements row for it.",
+  "_entitlementRules": "Expires on (single choice) decides when each allocation stops being in effect: 'Validity (months)' = the Validity (months) on its row, counted from its allocation date (allocationValidityMonths when that cell is blank); 'End Date' = the row's End Date (the last day in effect). Blank Expires on works as 'Validity (months)'. Requires Attachment = 'Yes' means a request of that leave type must carry an attachment; the row whose Start Date to End Date covers the request's start date decides. Leave days are the calendar days of the request's Leave periods (a half day at either end counts 0.5) and are taken from the earliest-expiring allocation in effect on each day. Requests in consumingStatuses use entitlement; pendingStatuses are shown as pending only. A leave type is checked against entitlements only for employees who have a Leave entitlements row for it.",
   "allocationValidityMonths": 12,
   "consumingStatuses": [
     "Approved",

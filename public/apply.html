@@ -3,9 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Apply leave</title>
+  <title data-i18n-title="nav.apply">Apply leave</title>
   <link rel="stylesheet" href="/app.css">
   <link rel="stylesheet" href="/calendar.css">
+  <script src="/i18n.js"></script>
   <script src="/app.js"></script>
   <script src="/calendar.js"></script>
   <style>
@@ -45,11 +46,22 @@
     .result table { font-size: 12px; }
     .proj td.until { white-space: nowrap; }
     .hint { font-size: 12px; color: var(--muted); font-weight: normal; }
+
+    /* Chosen days */
+    .days-head { display: flex; justify-content: space-between; align-items: baseline; font-size: 13px; font-weight: 600; margin-bottom: 4px; }
+    button.link { border: 0; background: none; color: var(--accent); padding: 0; font-size: 12px; }
+    .day-list { list-style: none; margin: 0 0 8px; padding: 0; max-height: 280px; overflow-y: auto; }
+    .day-list li { display: flex; align-items: center; gap: 6px; padding: 4px 0; border-bottom: 1px solid var(--line); font-size: 13px; }
+    .day-list .d { flex: 1; min-width: 0; }
+    .day-list .ph { display: block; font-size: 11px; color: #ad6800; }
+    .day-list select { font-size: 12px; padding: 2px; }
+    .day-list .x { border: 0; background: none; padding: 2px 6px; font-size: 16px; line-height: 1; color: var(--muted); }
+    .day-list .x:hover { color: var(--bad); }
   </style>
 </head>
 <body>
-  <h1 id="pageTitle">Apply leave</h1>
-  <p id="status" class="muted">Loading from Lark Base…</p>
+  <h1 id="pageTitle" data-i18n="nav.apply">Apply leave</h1>
+  <p id="status" class="muted" data-i18n="common.loading">Loading from Lark Base…</p>
 
   <main id="app" hidden>
     <div class="layout">
@@ -58,34 +70,22 @@
       </section>
 
       <aside class="panel">
-        <h2 id="formTitle">New request</h2>
+        <h2 id="formTitle" data-i18n="apply.newRequest">New request</h2>
         <div class="bal" id="balances"></div>
         <form id="applyForm">
-          <label>Type of leave <select name="leaveType" id="leaveType" required></select></label>
-          <div class="row">
-            <label>Start date <input type="date" name="start" required></label>
-            <label id="startHalfWrap">First day
-              <select name="startHalf"><option value="AM">Full day</option><option value="PM">Afternoon only</option></select>
-            </label>
-            <label id="dayPartWrap" hidden>Day
-              <select name="dayPart"><option value="full">Full day</option><option value="am">Morning only</option><option value="pm">Afternoon only</option></select>
-            </label>
-          </div>
-          <div class="row">
-            <label>End date <input type="date" name="end" required></label>
-            <label id="endHalfWrap">Last day
-              <select name="endHalf"><option value="PM">Full day</option><option value="AM">Morning only</option></select>
-            </label>
-          </div>
-          <p class="total" id="totalDays"><span class="hint">Pick dates on the calendar: click the first day, then the last.</span></p>
-          <label>Remarks (optional) <input type="text" name="reason" maxlength="500"></label>
-          <label>Attachment <span id="attachNeed">(optional)</span> <input type="file" name="attachment" id="attachment"></label>
-          <p class="hint attach-note">Only one file can be attached, up to 3 MB. If you need to send several, combine them into one file (for example, a single PDF) first.</p>
+          <label><span data-i18n="form.type">Type of leave</span> <select name="leaveType" id="leaveType" required></select></label>
+          <div class="days-head"><span data-i18n="form.days">Days</span>
+            <button type="button" class="link" id="clearDays" hidden data-i18n="form.clearAll">Clear all</button></div>
+          <ul class="day-list" id="dayList"></ul>
+          <p class="total" id="totalDays"><span class="hint" data-i18n="apply.pickHint">Click days on the calendar to add them; click again to remove.</span></p>
+          <label><span data-i18n="form.remarks">Remarks (optional)</span> <input type="text" name="reason" maxlength="500"></label>
+          <label><span><span data-i18n="form.attachment">Attachment</span> <span id="attachNeed" data-i18n="form.optional">(optional)</span></span> <input type="file" name="attachment" id="attachment"></label>
+          <p class="hint attach-note" data-i18n="form.attachNote">Only one file can be attached, up to 3 MB. If you need to send several, combine them into one file (for example, a single PDF) first.</p>
           <p class="error" id="attachError" hidden></p>
           <div class="buttons">
-            <button type="button" id="checkBtn">Check</button>
-            <button type="submit" class="primary" id="submitBtn">Submit</button>
-            <a href="/apply" id="cancelEdit" hidden>Cancel edit</a>
+            <button type="button" id="checkBtn" data-i18n="form.check">Check</button>
+            <button type="submit" class="primary" id="submitBtn" data-i18n="form.submit">Submit</button>
+            <a href="/apply" id="cancelEdit" hidden data-i18n="form.cancelEdit">Cancel edit</a>
           </div>
         </form>
         <div class="result" id="result" hidden></div>
@@ -97,7 +97,8 @@
   <script>
     let data;            // /api/leave/apply
     let editingId = null;
-    let picking = null;  // first clicked date while choosing a range
+    const chosen = new Map(); // the request's days: 'YYYY-MM-DD' -> 'full' | 'AM' | 'PM'
+    const chosenDays = () => [...chosen].sort((a, b) => a[0].localeCompare(b[0])).map(([date, part]) => ({ date, part }));
 
     // ---------- date helpers (UTC, 'YYYY-MM-DD') ----------
     const P = (s) => new Date(s + 'T00:00:00Z');
@@ -108,21 +109,17 @@
     // ---------- calendar ----------
     const cal = new LeaveCalendar($('calendar'), {
       legend: [
-        { label: 'You', style: 'background:#dbe7ff;border:1px solid var(--accent)' },
-        { label: 'Team, approved', style: 'background:#e8ecf3;border:1px solid #c9d1de' },
-        { label: 'Pending', style: 'border:1px dashed #c9d1de' },
-        { label: 'Public holiday', style: 'background:#fff7e6;border:1px solid #f0d9a8' },
+        { label: T('cal.you'), style: 'background:#dbe7ff;border:1px solid var(--accent)' },
+        { label: T('cal.teamApproved'), style: 'background:#e8ecf3;border:1px solid #c9d1de' },
+        { label: T('cal.pending'), style: 'border:1px dashed #c9d1de' },
+        { label: T('cal.holiday'), style: 'background:#fff7e6;border:1px solid #f0d9a8' },
       ],
       barLabel: (e) => e.mine
-        ? `You · ${e.leaveType}${e.status === 'Approved' ? '' : ` (${e.status.toLowerCase()})`}`
-        : `${e.name}${e.pending ? ' (pending)' : ''}`,
+        ? `${T('cal.you')} · ${typeLabel(e.leaveType)}${e.status === 'Approved' ? '' : statusSuffix(e.status)}`
+        : `${e.name}${e.pending ? T('cal.pendingSuffix') : ''}`,
       barClass: (e) => [e.mine ? 'mine' : '', e.pending ? 'pending' : '', e.mine && e.status === 'Pending cancellation' ? 'cancelling' : ''].join(' '),
       barId: (e) => (e.mine ? e.id : null),
-      dayClass: (d) => {
-        const f = $('applyForm');
-        const selStart = f.start.value, selEnd = f.end.value || f.start.value;
-        return [selStart && d >= selStart && d <= selEnd ? 'sel' : '', d === selStart || d === selEnd || d === picking ? 'sel-edge' : ''].join(' ');
-      },
+      dayClass: (d) => (chosen.has(d) ? 'sel sel-edge' : ''),
       onBar: (id, bar) => openLeavePop(bar),
       onDay: pickDay,
       onMonth: (m) => teamLeave.show(m),
@@ -131,7 +128,7 @@
     const teamLeave = LeaveCalendar.pager(cal,
       async ({ from, to }, { fresh }) => {
         const res = await api(`/api/leave/calendar?from=${from}&to=${to}${fresh ? '&fresh=1' : ''}`);
-        if (!res.ok) throw new Error(res.data.error || 'Could not load team leave');
+        if (!res.ok) throw new Error(res.data.error || T('common.loadTeamFailed'));
         return res.data; // { events, stale }
       },
       () => renderCalendar(),
@@ -143,26 +140,17 @@
       cal.render();
     }
 
+    // Clicking a day adds it (full day) or takes it off the request.
     function pickDay(d) {
-      const f = $('applyForm');
-      if (!picking || d < picking) {
-        picking = d;            // first click: start (and end) on this day
-        f.start.value = d;
-        f.end.value = d;
-      } else {
-        f.end.value = d;        // second click: end of the range
-        picking = null;
-      }
+      if (chosen.has(d)) chosen.delete(d); else chosen.set(d, 'full');
       if (!cal.inMonth(d)) cal.month = monthOf(d);
       onDatesChanged();
     }
 
     // ---------- your own leave: details and cancellation ----------
     const ACTION_TEXT = {
-      withdraw: { button: 'Cancel leave', confirm: 'Confirm cancellation', done: 'Leave cancelled.',
-        note: 'This leave hasn\'t been approved yet, so it will be cancelled straight away.' },
-      request_cancel: { button: 'Cancel leave', confirm: 'Send cancellation request', done: 'Cancellation requested. Your approver will confirm it.',
-        note: 'This leave is already approved, so your approver needs to confirm the cancellation.' },
+      withdraw: { button: T('pop.cancelLeave'), confirm: T('pop.withdrawConfirm'), done: T('pop.withdrawDone'), note: T('pop.withdrawNote') },
+      request_cancel: { button: T('pop.cancelLeave'), confirm: T('pop.requestConfirm'), done: T('pop.requestDone'), note: T('pop.requestNote') },
     };
     function closeLeavePop() { document.querySelector('.pop')?.remove(); }
     // Step 1: leave details and a Cancel leave button. Step 2: the reason box and confirm.
@@ -175,27 +163,27 @@
       const pop = document.createElement('div');
       pop.className = 'pop';
       pop.setAttribute('role', 'dialog');
-      pop.setAttribute('aria-label', 'Leave details');
+      pop.setAttribute('aria-label', T('pop.label'));
       pop.innerHTML = `
-        <h3>${esc(ev.leaveType)}</h3>
+        <h3>${esc(typeLabel(ev.leaveType))}</h3>
         <dl>
-          <dt>Dates</dt><dd>${esc(range(ev))}</dd>
-          <dt>Days</dt><dd>${n2(ev.days)}</dd>
-          <dt>Status</dt><dd>${esc(ev.status)}</dd>
-          ${ev.reason ? `<dt>Remarks</dt><dd>${esc(ev.reason)}</dd>` : ''}
+          <dt>${T('pop.dates')}</dt><dd>${esc(range(ev))}</dd>
+          <dt>${T('pop.days')}</dt><dd>${n2(ev.days)}</dd>
+          <dt>${T('pop.status')}</dt><dd>${esc(statusLabel(ev.status))}</dd>
+          ${ev.reason ? `<dt>${T('pop.remarks')}</dt><dd>${esc(ev.reason)}</dd>` : ''}
         </dl>
-        ${ev.status === 'Pending cancellation' ? '<p class="hint">Waiting for your approver to confirm the cancellation.</p>' : ''}
+        ${ev.status === 'Pending cancellation' ? `<p class="hint">${T('pop.awaitingCancel')}</p>` : ''}
         <div class="step1 buttons">
           ${text ? `<button type="button" data-start-cancel>${text.button}</button>` : ''}
-          <button type="button" data-pop-close>Close</button>
+          <button type="button" data-pop-close>${T('common.close')}</button>
         </div>
         ${text ? `<form class="step2" hidden>
           <p class="hint">${text.note}</p>
-          <label class="hint" for="cancelReason">Reason for cancelling</label>
+          <label class="hint" for="cancelReason">${T('pop.reasonLabel')}</label>
           <textarea id="cancelReason" rows="3" maxlength="1000" required></textarea>
           <div class="buttons">
             <button type="submit" class="primary">${text.confirm}</button>
-            <button type="button" data-back>Back</button>
+            <button type="button" data-back>${T('common.back')}</button>
           </div>
         </form>` : ''}
         <p class="msg error" hidden></p>`;
@@ -216,11 +204,11 @@
         step2.onsubmit = async (e) => {
           e.preventDefault();
           const reason = step2.querySelector('textarea').value.trim();
-          if (!reason) { msg.hidden = false; msg.textContent = 'Give a reason for cancelling.'; return; }
+          if (!reason) { msg.hidden = false; msg.textContent = T('pop.reasonRequired'); return; }
           const btn = step2.querySelector('[type=submit]');
           btn.disabled = true;
           const { ok, data: out } = await api('/api/leave/action', { recordId: ev.id, action: act, remarks: reason });
-          if (!ok) { msg.hidden = false; msg.textContent = out.error || 'Something went wrong.'; btn.disabled = false; return; }
+          if (!ok) { msg.hidden = false; msg.textContent = out.error || T('common.somethingWrong'); btn.disabled = false; return; }
           closeLeavePop();
           teamLeave.clear();
           await load();
@@ -232,7 +220,7 @@
     // Open a leave's details by record ID (used by /apply?leave=<id> from the balance page).
     function openLeaveById(id) {
       const ev = data.myEvents.find((x) => x.id === id);
-      if (!ev) return showResult(null, { error: 'That leave is no longer on your calendar.' });
+      if (!ev) return showResult(null, { error: T('apply.notOnCalendar') });
       cal.show(ev.start);
       const bar = cal.barFor(id);
       if (bar) { bar.scrollIntoView({ block: 'center' }); openLeavePop(bar); }
@@ -245,19 +233,17 @@
     function renderPanel() {
       const sel = $('leaveType');
       const cur = sel.value;
-      sel.innerHTML = data.leaveTypes.map((t) => `<option>${esc(t)}</option>`).join('');
+      sel.innerHTML = data.leaveTypes.map((t) => `<option value="${esc(t)}">${esc(typeLabel(t))}</option>`).join('');
       if (cur) sel.value = cur;
       renderBalances(); // shows the type now selected
-      const r = data.rules;
-      $('rulesNote').textContent = `Leave can be booked ahead or after the fact. Each day is checked against the allocations in effect on that day, ` +
-        `after your approved and pending leave.`;
+      $('rulesNote').textContent = T('apply.rulesNote');
     }
 
     // ---------- projected balance on the chosen start date ----------
     let projection = null;   // { date, balances: [{ leaveType, projected, breakdown }] }
     let projSeq = 0;
     async function loadProjection() {
-      const start = $('applyForm').start.value;
+      const start = chosenDays()[0]?.date;
       const seq = ++projSeq;
       if (!start || start <= data.today) { projection = null; return renderBalances(); }
       if (projection && projection.date === start) return renderBalances();
@@ -272,63 +258,59 @@
       const type = $('applyForm').leaveType.value;
       const shown = data.balances.filter((b) => b.leaveType === type);
       if (!shown.length) {
-        $('balances').innerHTML = `<span class="muted">${type ? `No ${esc(type)} entitlement recorded for you.` : 'Choose a type of leave to see your balance.'}</span>`;
+        $('balances').innerHTML = `<span class="muted">${type ? esc(T('apply.noEntitlement', { type: typeLabel(type) })) : T('apply.chooseType')}</span>`;
         return;
       }
       $('balances').innerHTML = shown.map((b) => {
         const p = projection?.balances.find((x) => x.leaveType === b.leaveType);
-        return `<div>${esc(b.leaveType)}
-          <b>${n2(b.applicable)}</b>applicable today${b.pending ? `, after ${n2(b.pending)} day(s) pending approval` : ''}
-          ${p ? `<div class="proj">Projected on ${esc(fmtDate(projection.date))}<b>${n2(p.projected)}</b>
-            after your approved and pending leave
-            ${p.breakdown.length ? `<details><summary>Made up of</summary><table>
-              <thead><tr><th>Allocation</th><th class="num">Allocated</th><th class="num">Left</th><th>Until</th></tr></thead><tbody>
+        return `<div>${esc(typeLabel(b.leaveType))}
+          <b>${n2(b.applicable)}</b>${T('apply.applicableToday')}${b.pending ? T('apply.afterPending', { n: n2(b.pending) }) : ''}
+          ${p ? `<div class="proj">${esc(T('apply.projectedOn', { date: fmtDate(projection.date) }))}<b>${n2(p.projected)}</b>
+            ${T('apply.afterBooked')}
+            ${p.breakdown.length ? `<details><summary>${T('apply.madeUpOf')}</summary><table>
+              <thead><tr><th>${T('th.allocation')}</th><th class="num">${T('th.allocated')}</th><th class="num">${T('th.left')}</th><th>${T('th.until')}</th></tr></thead><tbody>
               ${p.breakdown.filter((x) => x.remaining > 0.005).map((x) => `<tr><td>${esc(monthName(x.allocated))}</td><td class="num">${n2(x.amount)}</td><td class="num">${n2(x.remaining)}</td>
                 <td class="until">${esc(shortDate(plusDays(x.expires, -1)))}</td></tr>`).join('')}
               </tbody></table></details>` : ''}</div>` : ''}
         </div>`;
       }).join('');
     }
-    const shortDate = (d) => P(d).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+    const shortDate = (d) => fmtDate(d, 'short');
     // "Jul 2026" for a normal monthly allocation; the full date ("15 Jul 2026") when it was
     // allocated mid-month (e.g. a pro-rated first allocation from the joining date).
-    const monthName = (d) => d.slice(8) !== '01' ? shortDate(d)
-      : P(d).toLocaleDateString('en-SG', { month: 'short', year: 'numeric', timeZone: 'UTC' });
+    const monthName = (d) => d.slice(8) !== '01' ? shortDate(d) : fmtDate(d, 'month');
 
-    function localDays() {
-      // Calendar days, half-days at the ends (same as the Base's Days formula).
-      const f = $('applyForm');
-      const s = f.start.value, e = f.end.value || s;
-      if (!s || e < s) return 0;
-      const n = Math.round((P(e) - P(s)) / 86400000) + 1;
-      return Math.max(0, n - (f.startHalf.value === 'PM' ? 0.5 : 0) - (f.endHalf.value === 'AM' ? 0.5 : 0));
-    }
+    const localDays = () => chosenDays().reduce((t, d) => t + (d.part === 'full' ? 1 : 0.5), 0);
 
-    // One-day leave: a single "Day" choice (full day, morning or afternoon) instead of
-    // First day / Last day. It sets the same start and end halves the Base stores.
-    const DAY_PART = { full: ['AM', 'PM'], am: ['AM', 'AM'], pm: ['PM', 'PM'] };
-    function syncDayPart() {
-      const f = $('applyForm');
-      const single = !!f.start.value && f.end.value === f.start.value;
-      if (single && $('dayPartWrap').hidden) {
-        // Becoming one day: pick the choice matching the current halves.
-        const part = Object.keys(DAY_PART).find((k) => DAY_PART[k][0] === f.startHalf.value && DAY_PART[k][1] === f.endHalf.value) || 'full';
-        f.dayPart.value = part;
-        [f.startHalf.value, f.endHalf.value] = DAY_PART[part];
-      }
-      $('dayPartWrap').hidden = !single;
-      $('startHalfWrap').hidden = single;
-      $('endHalfWrap').hidden = single;
+    // The chosen days, each with Full day / AM / PM and a remove button.
+    function renderDayList() {
+      const days = chosenDays();
+      $('clearDays').hidden = !days.length;
+      $('dayList').innerHTML = days.map((d) => {
+        const hol = data?.holidays?.[d.date];
+        const opt = (v, key) => `<option value="${v}"${d.part === v ? ' selected' : ''}>${T(key)}</option>`;
+        return `<li data-date="${d.date}">
+          <span class="d">${esc(fmtDate(d.date))}${hol ? `<span class="ph">${esc(T('form.publicHoliday'))} · ${esc([].concat(hol).join(' / '))}</span>` : ''}</span>
+          <select aria-label="${esc(fmtDate(d.date))}">${opt('full', 'form.fullDay')}${opt('AM', 'form.am')}${opt('PM', 'form.pm')}</select>
+          <button type="button" class="x" aria-label="${esc(T('form.removeDay', { date: fmtDate(d.date) }))}">✕</button>
+        </li>`;
+      }).join('');
     }
+    $('dayList').addEventListener('change', (e) => {
+      const li = e.target.closest('li');
+      if (li && e.target.tagName === 'SELECT') { chosen.set(li.dataset.date, e.target.value); onDatesChanged(); }
+    });
+    $('dayList').addEventListener('click', (e) => {
+      const li = e.target.closest('li');
+      if (li && e.target.closest('.x')) { chosen.delete(li.dataset.date); onDatesChanged(); }
+    });
+    $('clearDays').onclick = () => { chosen.clear(); onDatesChanged(); };
 
     function onDatesChanged() {
-      const f = $('applyForm');
-      if (f.start.value && (!f.end.value || f.end.value < f.start.value)) f.end.value = f.start.value;
-      syncDayPart();
-      const n = localDays();
-      $('totalDays').innerHTML = f.start.value
-        ? `Total: <b>${n2(n)}</b> day(s)${picking ? ' <span class="hint">· click the last day</span>' : ''} <span id="checkNote"></span>`
-        : '<span class="hint">Pick dates on the calendar: click the first day, then the last.</span>';
+      renderDayList();
+      $('totalDays').innerHTML = chosen.size
+        ? `${T('apply.totalHtml', { n: n2(localDays()) })} <span id="checkNote"></span>`
+        : `<span class="hint">${T('apply.pickHint')}</span>`;
       $('result').hidden = true;
       renderCalendar();
       loadProjection();
@@ -345,17 +327,17 @@
         const t = $('applyForm').leaveType.value;
         required = !!(data?.balances || []).find((b) => b.leaveType === t)?.requiresAttachment;
       }
-      $('attachNeed').textContent = required ? '(required)' : '(optional)';
+      $('attachNeed').textContent = T(required ? 'form.required' : 'form.optional');
     }
     function autoCheck() {
       clearTimeout(checkTimer);
       setAttachmentNeed();
       const f = $('applyForm');
-      if (!f.start.value || !f.leaveType.value) { setSubmitBlocked(false); return; }
+      if (!chosen.size || !f.leaveType.value) { setSubmitBlocked(false); return; }
       const seq = ++checkSeq;
       setSubmitBlocked(true);
       const note = () => $('checkNote');
-      if (note()) note().innerHTML = '<span class="hint">· checking…</span>';
+      if (note()) note().innerHTML = `<span class="hint">${T('apply.checking')}</span>`;
       checkTimer = setTimeout(async () => {
         const res = await api('/api/leave/check', formRequest()).catch(() => null);
         if (seq !== checkSeq) return; // a newer change is being checked
@@ -367,24 +349,15 @@
         if (v.attachmentRequired !== undefined) setAttachmentNeed(v.attachmentRequired);
         if (note()) {
           note().innerHTML = v.ok
-            ? '<span class="ok">· OK to submit</span>'
+            ? `<span class="ok">${T('apply.okShort')}</span>`
             : `<span class="error">· ${v.errors.map((e) => esc(e.msg)).join(' ')}</span>` +
-              (v.suggestion || (v.checked && v.perDay.length) ? ' <span class="hint">Click Check for details.</span>' : '');
+              (v.checked && v.perDay.length ? ` <span class="hint">${T('apply.clickCheck')}</span>` : '');
         }
         setSubmitBlocked(!v.ok);
       }, 300);
     }
     const f0 = $('applyForm');
     f0.leaveType.addEventListener('change', () => { renderBalances(); autoCheck(); });
-    f0.dayPart.addEventListener('change', () => {
-      [f0.startHalf.value, f0.endHalf.value] = DAY_PART[f0.dayPart.value];
-      onDatesChanged();
-    });
-    ['start', 'end', 'startHalf', 'endHalf'].forEach((n) => f0[n].addEventListener('change', () => {
-      picking = null;
-      if (n === 'start' && f0.start.value) cal.month = monthOf(f0.start.value);
-      onDatesChanged();
-    }));
 
     function showResult(v, { submitted, error, info } = {}) {
       const el = $('result');
@@ -392,37 +365,23 @@
       if (info && !v) { el.innerHTML = `<p class="ok">${esc(info)}</p>`; return; }
       if (error && !v) { el.innerHTML = `<p class="error">${esc(error)}</p>`; return; }
       let html = '';
-      if (submitted) html += `<p class="ok"><b>Submitted.</b> Pending approval. <a href="/balance">View on balance page →</a></p>`;
-      else if (v.ok) html += `<p class="ok"><b>OK to submit:</b> ${n2(v.total)} day(s).</p>`;
+      if (submitted) html += `<p class="ok">${T('apply.submittedHtml')} <a href="/balance">${T('apply.viewBalance')}</a></p>`;
+      else if (v.ok) html += `<p class="ok">${T('apply.okHtml', { n: n2(v.total) })}</p>`;
       else html += `<ul class="error">${v.errors.map((e) => `<li>${esc(e.msg)}</li>`).join('')}</ul>`;
-      if (v.suggestion) {
-        html += `<p>Earliest dates that work: <b>${esc(fmtDate(v.suggestion.start))}${v.suggestion.end !== v.suggestion.start ? ' – ' + esc(fmtDate(v.suggestion.end)) : ''}</b>
-          <button type="button" id="useSuggestion">Use</button></p>`;
-      }
       if (v.checked && v.perDay.length) {
-        html += `<table><thead><tr><th>Day</th><th class="num">Days</th><th class="num">Available</th><th class="num">After</th></tr></thead><tbody>
-          ${v.perDay.map((p) => `<tr><td>${esc(fmtDate(p.date))}${p.half ? ' ' + p.half : ''}</td><td class="num">${n2(p.portion)}</td>
+        html += `<table><thead><tr><th>${T('th.day')}</th><th class="num">${T('th.days')}</th><th class="num">${T('th.available')}</th><th class="num">${T('th.after')}</th></tr></thead><tbody>
+          ${v.perDay.map((p) => `<tr><td>${esc(fmtDate(p.date))}${p.half ? ' ' + T(p.half === 'AM' ? 'half.am' : 'half.pm') : ''}</td><td class="num">${n2(p.portion)}</td>
             <td class="num">${n2(p.available)}</td><td class="num ${p.ok ? '' : 'neg'}">${n2(p.after)}</td></tr>`).join('')}
           </tbody></table>`;
       } else if (v.total && !v.checked) {
-        html += `<p class="muted">This leave type isn't checked against an entitlement.</p>`;
+        html += `<p class="muted">${T('apply.notChecked')}</p>`;
       }
       el.innerHTML = html;
-      const btn = $('useSuggestion');
-      if (btn) btn.onclick = () => {
-        const f = $('applyForm');
-        f.start.value = v.suggestion.start;
-        f.end.value = v.suggestion.end;
-        cal.month = monthOf(v.suggestion.start);
-        onDatesChanged();
-        check();
-      };
     }
 
     const formRequest = () => {
       const f = $('applyForm');
-      return { leaveType: f.leaveType.value, start: f.start.value, end: f.end.value || f.start.value,
-               startHalf: f.startHalf.value, endHalf: f.endHalf.value, reason: f.reason.value, recordId: editingId,
+      return { leaveType: f.leaveType.value, days: chosenDays(), reason: f.reason.value, recordId: editingId,
                hasAttachment: !!$('attachment').files[0] };
     };
 
@@ -436,8 +395,8 @@
     function attachmentProblem() {
       const file = $('attachment').files[0];
       if (!file) return '';
-      if (file.size > MAX_ATTACHMENT) return `${file.name} is larger than 3 MB. Choose a smaller file.`;
-      if (!file.size) return `${file.name} is empty.`;
+      if (file.size > MAX_ATTACHMENT) return T('apply.fileTooBig', { name: file.name });
+      if (!file.size) return T('apply.fileEmpty', { name: file.name });
       return '';
     }
     $('attachment').addEventListener('change', () => {
@@ -452,7 +411,7 @@
       return new Promise((resolve, reject) => {
         const r = new FileReader();
         r.onload = () => resolve({ name: file.name, type: file.type, data: String(r.result).split(',')[1] || '' });
-        r.onerror = () => reject(new Error('Could not read the attachment.'));
+        r.onerror = () => reject(new Error(T('apply.fileUnreadable')));
         r.readAsDataURL(file);
       });
     }
@@ -467,16 +426,15 @@
       let attachment = null;
       try { attachment = await readAttachment(); }
       catch (err) { btn.disabled = false; return showResult(null, { error: err.message }); }
-      if (attachment) btn.textContent = 'Uploading…';
+      if (attachment) btn.textContent = T('form.uploading');
       const { ok, data: out } = await api('/api/leave/submit', { ...formRequest(), attachment });
       btn.textContent = label;
       btn.disabled = false;
       if (out.validation && !ok) { checkSeq++; clearTimeout(checkTimer); setSubmitBlocked(true); if ($('checkNote')) $('checkNote').innerHTML = ''; return showResult(out.validation); }
       if (!ok) return showResult(null, { error: out.error });
       $('applyForm').reset();
-      syncDayPart();
+      chosen.clear();
       $('attachError').hidden = true;
-      picking = null;
       checkSeq++; setSubmitBlocked(false);
       if (editingId) { editingId = null; history.replaceState(null, '', '/apply'); setEditing(null); }
       await load();
@@ -484,16 +442,17 @@
     }
 
     function setEditing(r) {
-      $('formTitle').textContent = r ? 'Edit request' : 'New request';
-      $('pageTitle').textContent = r ? 'Edit leave request' : 'Apply leave';
-      $('submitBtn').textContent = r ? 'Resubmit' : 'Submit';
+      $('formTitle').textContent = T(r ? 'apply.editRequest' : 'apply.newRequest');
+      $('pageTitle').textContent = T(r ? 'apply.editTitle' : 'nav.apply');
+      $('submitBtn').textContent = T(r ? 'form.resubmit' : 'form.submit');
       $('cancelEdit').hidden = !r;
     }
 
     async function load() {
       const res = await api('/api/leave/apply');
-      if (!res.ok) return pageError(res.data.error || 'Could not load leave data');
+      if (!res.ok) return pageError(res.data.error || T('common.loadLeaveFailed'));
       data = res.data;
+      setTypeLabels(data.typeLabels);
       $('status').hidden = true;
       $('app').hidden = false;
       renderPanel();
@@ -514,15 +473,13 @@
       const editId = new URLSearchParams(location.search).get('edit');
       if (editId && data) {
         const r = data.editable.find((x) => x.id === editId);
-        if (!r) return showResult(null, { error: 'That request can no longer be edited.' });
+        if (!r) return showResult(null, { error: T('apply.noLongerEditable') });
         editingId = r.id;
         const f = $('applyForm');
         f.leaveType.value = r.leaveType;
         renderBalances();
-        f.start.value = r.start;
-        f.end.value = r.end;
-        f.startHalf.value = r.startHalf === 'PM' ? 'PM' : 'AM';
-        f.endHalf.value = r.endHalf === 'AM' ? 'AM' : 'PM';
+        chosen.clear();
+        for (const d of r.dayList) chosen.set(d.date, d.part);
         f.reason.value = r.reason;
         cal.month = monthOf(r.start);
         setEditing(r);

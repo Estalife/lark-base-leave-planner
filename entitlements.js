@@ -77,18 +77,50 @@ function allocationSchedule(ent) {
 }
 
 // ---------- leave days ----------
-// Every calendar day from start to end (matching the Base's Days formula), or working
-// days only when isWorkingDay is given. startHalf 'PM' = first day afternoon only;
-// endHalf 'AM' = last day morning only.
+// The days a request covers, as { date, portion, am, pm }, in date order: its own day list
+// (r.dayList: [{ date, part: 'full' | 'AM' | 'PM' }], one Leave Days row each), optionally
+// working days only when isWorkingDay is given.
 function leaveDays(r, isWorkingDay) {
+  const byDate = new Map();
+  for (const x of Array.isArray(r.dayList) ? r.dayList : []) {
+    if (!x || !x.date || (isWorkingDay && !isWorkingDay(x.date))) continue;
+    const am = x.part !== 'PM', pm = x.part !== 'AM';
+    const had = byDate.get(x.date);
+    byDate.set(x.date, had ? { am: had.am || am, pm: had.pm || pm } : { am, pm });
+  }
+  return [...byDate.entries()].sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([date, { am, pm }]) => ({ date, portion: (am ? 0.5 : 0) + (pm ? 0.5 : 0), am, pm }));
+}
+// ---------- leave periods ----------
+// A request is stored as periods: runs of back-to-back days { start, end, startHalf, endHalf },
+// where startHalf 'PM' = the first day is afternoon only and endHalf 'AM' = the last day is
+// morning only. The app works with days ([{ date, part }]) and converts both ways.
+
+// Days -> periods. Two days join when the first runs to the end of the day and the next
+// starts in the morning; anything else starts a new period.
+function dayRuns(dayList) {
+  const runs = [];
+  for (const d of [...dayList].sort((a, b) => a.date.localeCompare(b.date))) {
+    const last = runs[runs.length - 1];
+    if (last && addDays(last.end, 1) === d.date && last.endHalf !== 'AM' && d.part !== 'PM') {
+      last.end = d.date;
+      last.endHalf = d.part === 'AM' ? 'AM' : 'PM';
+    } else {
+      runs.push({ start: d.date, end: d.date, startHalf: d.part === 'PM' ? 'PM' : 'AM', endHalf: d.part === 'AM' ? 'AM' : 'PM' });
+    }
+  }
+  return runs;
+}
+// Period -> its days. A blank end means one day; a one-day period that is afternoon-only at
+// the start and morning-only at the end covers no time and gives no days.
+function periodDays(p) {
   const out = [];
-  if (!r.start || !r.end || r.end < r.start) return out;
-  for (let d = r.start; d <= r.end; d = addDays(d, 1)) {
-    if (isWorkingDay && !isWorkingDay(d)) continue;
-    const am = !(d === r.start && r.startHalf === 'PM');
-    const pm = !(d === r.end && r.endHalf === 'AM');
-    const portion = (am ? 0.5 : 0) + (pm ? 0.5 : 0);
-    if (portion > 0) out.push({ date: d, portion, am, pm });
+  const end = p.end || p.start;
+  if (!p.start || end < p.start) return out;
+  for (let d = p.start; d <= end; d = addDays(d, 1)) {
+    const am = !(d === p.start && p.startHalf === 'PM');
+    const pm = !(d === end && p.endHalf === 'AM');
+    if (am || pm) out.push({ date: d, part: am && pm ? 'full' : am ? 'AM' : 'PM' });
   }
   return out;
 }
@@ -226,33 +258,33 @@ function availability(tranches, existing, added) {
   });
 }
 
-// req: { leaveType, start, end, startHalf, endHalf }
+// req: { leaveType, dayList: [{ date, part }], start (first day) }
 // ctx: { today, entitlements (this employee, all types), requests (this employee, normalized),
 //        excludeId, leaveTypes, reservingStatuses, validityMonths }
 // A leave type is checked against entitlements when the employee has at least one
 // Leave entitlements row for it; types without rows (e.g. unpaid) aren't limited.
 // No notice or booking-window limits: leave can be booked ahead or after the fact.
-function validateRequest(req, ctx, { skipSuggestion } = {}) {
+// Errors carry a message key and its values ({ rule, key, vars }); the server turns them into
+// text in the user's language (public/i18n.js). vars.dates are 'YYYY-MM-DD' lists.
+function validateRequest(req, ctx) {
   const errors = [];
-  const add = (rule, msg) => errors.push({ rule, msg });
+  const add = (rule, key, vars = {}) => errors.push({ rule, key, vars });
   const empty = { ok: false, errors, days: [], total: 0, perDay: [] };
 
-  if (!req.leaveType) add('form', 'Choose a leave type.');
-  else if (ctx.leaveTypes && !ctx.leaveTypes.includes(req.leaveType)) add('form', `Unknown leave type "${req.leaveType}".`);
-  const isDate = (x) => typeof x === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(x);
-  if (!isDate(req.start) || !isDate(req.end)) { add('form', 'Choose a start and end date.'); return empty; }
-  if (req.end < req.start) { add('form', 'End date is before start date.'); return empty; }
+  if (!req.leaveType) add('form', 'val.chooseType');
+  else if (ctx.leaveTypes && !ctx.leaveTypes.includes(req.leaveType)) add('form', 'val.unknownType', { type: req.leaveType });
+  if (!Array.isArray(req.dayList) || !req.dayList.length) { add('form', 'val.chooseDates'); return empty; }
 
   const days = leaveDays(req);
   const total = days.reduce((t, d) => t + d.portion, 0);
-  if (total === 0) add('form', 'That selection covers no leave time.');
+  if (total === 0) add('form', 'val.noTime');
 
   // Own overlap (any leave type), exact to the half day.
   const active = ctx.requests.filter((r) => r.id !== ctx.excludeId && ctx.reservingStatuses.includes(r.status));
   const mine = new Map(days.map((d) => [d.date, d]));
   for (const r of active) {
     const clash = leaveDays(r).filter((d) => { const m = mine.get(d.date); return m && ((m.am && d.am) || (m.pm && d.pm)); });
-    if (clash.length) add('overlap', `Overlaps your ${r.status.toLowerCase()} ${r.leaveType || 'leave'} on ${clash.map((d) => d.date).join(', ')}.`);
+    if (clash.length) add('overlap', 'val.overlap', { status: r.status, type: r.leaveType || '', dates: clash.map((d) => d.date) });
   }
 
   // Entitlement: existing approved and pending leave keeps the allocations it was given
@@ -265,29 +297,19 @@ function validateRequest(req, ctx, { skipSuggestion } = {}) {
     const existing = active.filter((r) => r.leaveType === req.leaveType).flatMap((r) => leaveDays(r));
     perDay = availability(tranches, existing, days);
     const short = perDay.filter((p) => !p.ok);
-    if (!tranches.length) add('balance', `You have no ${req.leaveType} entitlement recorded.`);
-    else if (short.length) add('balance', `Not enough ${req.leaveType} on ${short.map((p) => p.date).join(', ')}.`);
+    if (!tranches.length) add('balance', 'val.noEntitlement', { type: req.leaveType });
+    else if (short.length) add('balance', 'val.notEnough', { type: req.leaveType, dates: short.map((p) => p.date) });
   }
 
   const result = { ok: errors.length === 0, errors, days, total, checked, perDay };
 
-  // Earliest later dates (same length and halves) that pass every check.
-  if (!result.ok && !skipSuggestion && days.length && errors.every((e) => e.rule === 'balance' || e.rule === 'overlap')) {
-    const span = Math.round((parse(req.end) - parse(req.start)) / 86400000);
-    const searchEnd = addMonths(req.start, 12);
-    for (let start = addDays(req.start, 1); start <= searchEnd; start = addDays(start, 1)) {
-      const cand = { ...req, start, end: addDays(start, span) };
-      if (validateRequest(cand, ctx, { skipSuggestion: true }).ok) { result.suggestion = { start: cand.start, end: cand.end }; break; }
-    }
-  }
-
   // Attachment: required by the leave type's entitlement row. A request being edited
   // keeps the file it already has unless a new one replaces it.
-  if (!skipSuggestion && req.leaveType && days.length) {
-    result.attachmentRequired = requiresAttachment(ctx.entitlements.filter((e) => e.leaveType === req.leaveType), req.start);
+  if (req.leaveType && days.length) {
+    result.attachmentRequired = requiresAttachment(ctx.entitlements.filter((e) => e.leaveType === req.leaveType), days[0].date);
     const kept = ctx.excludeId && ctx.requests.find((r) => r.id === ctx.excludeId)?.attachments?.length > 0;
     if (result.attachmentRequired && !req.hasAttachment && !kept) {
-      errors.push({ rule: 'attachment', msg: `${req.leaveType} needs an attachment.` });
+      add('attachment', 'val.needsAttachment', { type: req.leaveType });
       result.ok = false;
     }
   }
@@ -296,4 +318,4 @@ function validateRequest(req, ctx, { skipSuggestion } = {}) {
 
 const isDate = (x) => typeof x === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(x) && fmt(parse(x)) === x;
 
-module.exports = { allocationSchedule, leaveDays, leaveTypeBalance, validateRequest, addMonths, addDays, isDate, expiryOf, requiresAttachment };
+module.exports = { allocationSchedule, leaveDays, dayRuns, periodDays, leaveTypeBalance, validateRequest, addMonths, addDays, isDate, expiryOf, requiresAttachment };
