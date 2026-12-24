@@ -363,8 +363,16 @@ function normalizePeriod(row) {
     applicantIds: usersOf(f[PF.applicant]).map((u) => u.id),
     status: canonicalStatus(textOf(f[PF.status])),
     leaveType: textOf(f[PF.leaveType]),
+    startMs: parse.numberOf(f[PF.start]), // as stored, to spot rows whose times are out of date
+    endMs: parse.numberOf(f[PF.end]),
   };
 }
+// Leave Period Start/End carry times for calendar automations: a period starts at dayStart
+// (halfDay if it starts in the afternoon) and ends at dayEnd (halfDay if it ends in the morning).
+const PT = LEAVE_CFG.periodTimes || { dayStart: '00:00', halfDay: '12:00', dayEnd: '23:59' };
+const minutesOf = (hhmm) => { const [h, m] = String(hhmm).split(':').map(Number); return (h * 60 + (m || 0)) * 60000; };
+const periodStartMs = (p) => leave.dateToMs(p.start, TZ) + minutesOf(p.startHalf === 'PM' ? PT.halfDay : PT.dayStart);
+const periodEndMs = (p) => leave.dateToMs(p.end, TZ) + minutesOf(p.endHalf === 'AM' ? PT.halfDay : PT.dayEnd);
 const periodView = ({ id, start, end, startHalf, endHalf }) => ({ id, start, end, startHalf, endHalf });
 const daysOfPeriods = (periods) => periods.flatMap(entitlements.periodDays).sort((a, b) => a.date.localeCompare(b.date));
 // Requests built from Leave periods rows alone (no Leave requests call), through the rows'
@@ -1172,12 +1180,14 @@ async function leaveSubmit(session, body) {
 async function syncPeriods(token, requestId, have, wantDays) {
   const key = (p) => `${p.start}|${p.end}|${p.startHalf}|${p.endHalf}`;
   const want = entitlements.dayRuns(wantDays);
-  const haveKeys = new Set(have.map(key));
+  // A stored period only counts as unchanged if its times are right too.
+  const timesOk = (p) => p.startMs == null || (p.startMs === periodStartMs(p) && p.endMs === periodEndMs(p));
+  const haveKeys = new Set(have.filter(timesOk).map(key));
   const wantKeys = new Set(want.map(key));
-  const spare = have.filter((p) => p.id && !wantKeys.has(key(p)));
+  const spare = have.filter((p) => p.id && !(wantKeys.has(key(p)) && timesOk(p)));
   const missing = want.filter((p) => !haveKeys.has(key(p)));
   const fields = (p) => ({
-    [PF.start]: leave.dateToMs(p.start, TZ), [PF.end]: leave.dateToMs(p.end, TZ),
+    [PF.start]: periodStartMs(p), [PF.end]: periodEndMs(p),
     [PF.startHalf]: HALVES[p.startHalf], [PF.endHalf]: HALVES[p.endHalf],
   });
   const change = missing.slice(0, spare.length).map((p, i) => ({ record_id: spare[i].id, fields: fields(p) }));
@@ -1378,7 +1388,7 @@ function handler(req, res) {
 }
 module.exports = handler;
 // For unit tests only (test/): helpers with no Lark access of their own.
-module.exports._internal = {
+module.exports._internal = { periodStartMs, periodEndMs,
   cleanRequest, linkIdsOf, normalizePeriod, normalizeRecord, requestsFromPeriods, syncPeriods,
   maskLarkIds, callLabel, PF, F,
 };

@@ -1,6 +1,8 @@
 {
   "_comment": "Leave rules. Entitlements come from the Lark Base Leave entitlements table and public holidays from the Public Holidays table. There are no notice or booking-window limits.",
   "timezone": "Asia/Singapore",
+  "_periodTimes": "Times written into Leave Period Start/End, in the time zone above, so a Base automation can make calendar events: a full day runs dayStart-dayEnd (Lark treats 00:00-23:59 as an all-day event); a half day splits at halfDay (morning dayStart-halfDay, afternoon halfDay-dayEnd).",
+  "periodTimes": { "dayStart": "00:00", "halfDay": "12:00", "dayEnd": "23:59" },
   "_holidayFields": "Field names in the Public Holidays table (LARK_BASE_PUBLIC_HOLIDAYS_TABLE_ID). label (PH_ID, which names the country too) is shown in the app; title is the fallback when label is empty. End date is optional; a blank end means a one-day holiday.",
   "holidayFields": {
     "label": "PH_ID",

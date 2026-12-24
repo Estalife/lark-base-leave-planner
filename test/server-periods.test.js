@@ -13,7 +13,7 @@ const { _internal: S } = require('../server.js');
 const { PF, F } = S;
 
 // Lark stores dates as milliseconds at midnight Singapore time.
-const ms = (d) => Date.parse(d + 'T00:00:00+08:00');
+const ms = (d, time = '00:00') => Date.parse(`${d}T${time}:00+08:00`);
 const periodRow = (id, requestId, start, end, startHalf = 'AM', endHalf = 'PM', more = {}) => ({
   record_id: id,
   fields: {
@@ -110,8 +110,8 @@ test('syncPeriods: a new request writes one row per run of days', async () => {
   assert.equal(calls[0].op, 'batch_create');
   assert.equal(calls[0].table, 'tblPERIODS000001');
   assert.deepEqual(calls[0].body.records.map((r) => r.fields), [
-    { [PF.request]: ['recNEW'], [PF.start]: ms('2027-03-25'), [PF.end]: ms('2027-03-26'), [PF.startHalf]: 'AM', [PF.endHalf]: 'PM' },
-    { [PF.request]: ['recNEW'], [PF.start]: ms('2027-03-29'), [PF.end]: ms('2027-03-29'), [PF.startHalf]: 'AM', [PF.endHalf]: 'AM' },
+    { [PF.request]: ['recNEW'], [PF.start]: ms('2027-03-25'), [PF.end]: ms('2027-03-26', '23:59'), [PF.startHalf]: 'AM', [PF.endHalf]: 'PM' },
+    { [PF.request]: ['recNEW'], [PF.start]: ms('2027-03-29'), [PF.end]: ms('2027-03-29', '12:00'), [PF.startHalf]: 'AM', [PF.endHalf]: 'AM' },
   ]);
 });
 
@@ -126,7 +126,7 @@ test('syncPeriods: changed periods are rewritten in place, extra ones added', as
   const create = calls.find((c) => c.op === 'batch_create');
   const update = calls.find((c) => c.op === 'batch_update');
   assert.deepEqual(update.body.records, [{ record_id: 'recP1', fields: {
-    [PF.start]: ms('2027-03-25'), [PF.end]: ms('2027-03-25'), [PF.startHalf]: 'AM', [PF.endHalf]: 'PM' } }]);
+    [PF.start]: ms('2027-03-25'), [PF.end]: ms('2027-03-25', '23:59'), [PF.startHalf]: 'AM', [PF.endHalf]: 'PM' } }]);
   assert.equal(create.body.records.length, 2);
 });
 
@@ -140,6 +140,28 @@ test('syncPeriods: periods no longer needed are unlinked, never deleted', async 
     { record_id: 'recP2', fields: { [PF.request]: [] } },
     { record_id: 'recP3', fields: { [PF.request]: [] } },
   ]);
+});
+
+test('period times: whole days 00:00-23:59, halves split at 12:00 (Singapore time)', () => {
+  const p = (start, end, startHalf, endHalf) => ({ start, end, startHalf, endHalf });
+  const at = (x) => [S.periodStartMs(x), S.periodEndMs(x)];
+  assert.deepEqual(at(p('2027-03-25', '2027-03-25', 'AM', 'PM')), [ms('2027-03-25'), ms('2027-03-25', '23:59')]); // full day
+  assert.deepEqual(at(p('2027-03-25', '2027-03-25', 'AM', 'AM')), [ms('2027-03-25'), ms('2027-03-25', '12:00')]); // morning
+  assert.deepEqual(at(p('2027-03-25', '2027-03-25', 'PM', 'PM')), [ms('2027-03-25', '12:00'), ms('2027-03-25', '23:59')]); // afternoon
+  assert.deepEqual(at(p('2027-03-23', '2027-03-25', 'PM', 'AM')), [ms('2027-03-23', '12:00'), ms('2027-03-25', '12:00')]);
+  // Reading a period back still gives the dates, whatever the times.
+  const back = S.normalizePeriod({ record_id: 'r', fields: { [PF.start]: ms('2027-03-25', '12:00'), [PF.end]: ms('2027-03-25', '23:59') } });
+  assert.deepEqual([back.start, back.end], ['2027-03-25', '2027-03-25']);
+});
+
+test('syncPeriods: a period stored without times is rewritten with them', async () => {
+  const old = { ...have('recP1', '2027-03-25', '2027-03-25'), startMs: ms('2027-03-25'), endMs: ms('2027-03-25') };
+  const calls = await capture(() => S.syncPeriods('u-token', 'recR1', [old], days('2027-03-25')));
+  assert.deepEqual(calls.map((c) => c.op), ['batch_update']);
+  assert.equal(calls[0].body.records[0].record_id, 'recP1');
+  assert.equal(calls[0].body.records[0].fields[PF.end], ms('2027-03-25', '23:59'));
+  const right = { ...old, endMs: ms('2027-03-25', '23:59') };
+  assert.deepEqual(await capture(() => S.syncPeriods('u-token', 'recR1', [right], days('2027-03-25'))), []);
 });
 
 test('maskLarkIds and callLabel: logs never show full IDs', () => {
