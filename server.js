@@ -15,7 +15,7 @@ const I18N = require('./public/i18n.js');
 const keep4 = (id, prefix = '') => `${prefix}…${id.slice(-4)}`;
 const configuredIds = ['LARK_APP_ID', 'LARK_BASE_APP_TOKEN', 'LARK_BASE_TABLE_ID',
   'LARK_BASE_EMPLOYEES_TABLE_ID', 'LARK_BASE_ENTITLEMENTS_TABLE_ID', 'LARK_BASE_PUBLIC_HOLIDAYS_TABLE_ID',
-  'LARK_BASE_LEAVE_PERIODS_TABLE_ID', 'LARK_BASE_LEAVE_DAYS_TABLE_ID']
+  'LARK_BASE_LEAVE_PERIODS_TABLE_ID']
   .map((k) => process.env[k]).filter((v) => v && v.length >= 6);
 const maskLarkIds = (text) => {
   let out = String(text);
@@ -46,7 +46,7 @@ const EMPLOYEES_TABLE_ID = process.env.LARK_BASE_EMPLOYEES_TABLE_ID;
 const ENTITLEMENTS_TABLE_ID = process.env.LARK_BASE_ENTITLEMENTS_TABLE_ID;
 const HOLIDAYS_TABLE_ID = process.env.LARK_BASE_PUBLIC_HOLIDAYS_TABLE_ID;
 // Leave periods table (was Leave Days; the old setting name still works).
-const PERIODS_TABLE_ID = process.env.LARK_BASE_LEAVE_PERIODS_TABLE_ID || process.env.LARK_BASE_LEAVE_DAYS_TABLE_ID;
+const PERIODS_TABLE_ID = process.env.LARK_BASE_LEAVE_PERIODS_TABLE_ID;
 
 // Set VERIFY_SCOPED_QUERIES=1 to cross-check every scoped Base query against a full
 // table read (logged, never sent to the browser). For testing the filters only.

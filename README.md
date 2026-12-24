@@ -104,7 +104,7 @@ Copy [.env.example](.env.example) to `.env` and fill it in. `.env` is git-ignore
 | `SESSION_SECRET` | At least 32 random characters, used to encrypt the sign-in cookie. Generate one with `node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"`. Changing it signs everyone out. |
 | `LARK_BASE_APP_TOKEN` | The Base ID, from its address: `…/base/<APP_TOKEN>?table=<TABLE_ID>` |
 | `LARK_BASE_TABLE_ID` | Leave requests table |
-| `LARK_BASE_LEAVE_PERIODS_TABLE_ID` | Leave periods table (the older name `LARK_BASE_LEAVE_DAYS_TABLE_ID` also works) |
+| `LARK_BASE_LEAVE_PERIODS_TABLE_ID` | Leave periods table |
 | `LARK_BASE_EMPLOYEES_TABLE_ID` | Employees table |
 | `LARK_BASE_ENTITLEMENTS_TABLE_ID` | Leave entitlements table |
 | `LARK_BASE_PUBLIC_HOLIDAYS_TABLE_ID` | Public Holidays table |
