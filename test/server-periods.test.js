@@ -74,6 +74,9 @@ test('normalizeRecord: a request takes its dates from its linked periods only', 
   assert.deepEqual([r.start, r.end], ['2027-03-25', '2027-03-29']);
   assert.equal(r.status, 'Pending approval'); // the config's spelling
   assert.equal(r.periods.length, 2);
+  // Found from the periods' own link when the request's link field is missing or named differently.
+  const viaPeriods = S.normalizeRecord({ ...row, fields: { ...row.fields, [F.periods]: undefined } }, periods);
+  assert.deepEqual(viaPeriods.dayList.map((d) => d.date), ['2027-03-25', '2027-03-26', '2027-03-29']);
   // Without period rows a request has no dates.
   assert.deepEqual(S.normalizeRecord({ ...row, fields: { ...row.fields, [F.periods]: null } }).dayList, []);
 });
@@ -90,22 +93,32 @@ test('cleanRequest: the submitted day list is checked, de-duplicated and sorted'
   assert.equal(S.cleanRequest({ days: many }).tooMany, true);
 });
 
-// Saving: capture the batch calls syncPeriods makes instead of sending them.
+// Saving: capture the calls the server makes to Lark instead of sending them. Writes are made
+// as the app: the app token request is answered with 't-app' and counted separately.
+let appTokenRequests = 0;
 async function capture(fn) {
   const calls = [];
   const real = global.fetch;
-  global.fetch = async (url, init) => {
-    calls.push({ op: String(url).split('?')[0].split('/').pop(), table: String(url).match(/tables\/([^/]+)/)[1], body: JSON.parse(init.body) });
-    return { json: async () => ({ code: 0, data: {} }) };
+  global.fetch = async (url, init = {}) => {
+    if (String(url).includes('tenant_access_token')) {
+      appTokenRequests++;
+      return { json: async () => ({ code: 0, tenant_access_token: 't-app', expire: 7200 }) };
+    }
+    const table = String(url).match(/tables\/([^/]+)/);
+    calls.push({ op: String(url).split('?')[0].split('/').pop(), method: init.method, table: table && table[1],
+      auth: init.headers?.Authorization, body: init.body && typeof init.body === 'string' ? JSON.parse(init.body) : init.body });
+    return { json: async () => ({ code: 0, data: { record: { record_id: 'recNEW' }, file_token: 'boxFILE0001' } }) };
   };
   try { await fn(); } finally { global.fetch = real; }
   return calls;
 }
+// The signed-in person: their token is for reads only; writes name them in Actioned By.
+const session = { token: 'u-token', openId: 'ou_actor0000000000000000000001', name: 'Mei' };
 const have = (id, start, end, startHalf = 'AM', endHalf = 'PM') => ({ id, start, end, startHalf, endHalf });
 const days = (...spec) => spec.map((s) => { const [date, part = 'full'] = s.split(' '); return { date, part }; });
 
 test('syncPeriods: a new request writes one row per run of days', async () => {
-  const calls = await capture(() => S.syncPeriods('u-token', 'recNEW', [], days('2027-03-25', '2027-03-26', '2027-03-29 AM')));
+  const calls = await capture(() => S.syncPeriods(session, 'recNEW', [], days('2027-03-25', '2027-03-26', '2027-03-29 AM')));
   assert.equal(calls.length, 1);
   assert.equal(calls[0].op, 'batch_create');
   assert.equal(calls[0].table, 'tblPERIODS000001');
@@ -116,12 +129,12 @@ test('syncPeriods: a new request writes one row per run of days', async () => {
 });
 
 test('syncPeriods: unchanged periods are left alone', async () => {
-  const calls = await capture(() => S.syncPeriods('u-token', 'recR1', [have('recP1', '2027-03-25', '2027-03-26')], days('2027-03-25', '2027-03-26')));
+  const calls = await capture(() => S.syncPeriods(session, 'recR1', [have('recP1', '2027-03-25', '2027-03-26')], days('2027-03-25', '2027-03-26')));
   assert.deepEqual(calls, []);
 });
 
 test('syncPeriods: changed periods are rewritten in place, extra ones added', async () => {
-  const calls = await capture(() => S.syncPeriods('u-token', 'recR1',
+  const calls = await capture(() => S.syncPeriods(session, 'recR1',
     [have('recP1', '2027-03-25', '2027-03-26')], days('2027-03-25', '2027-03-29', '2027-03-31 PM')));
   const create = calls.find((c) => c.op === 'batch_create');
   const update = calls.find((c) => c.op === 'batch_update');
@@ -131,7 +144,7 @@ test('syncPeriods: changed periods are rewritten in place, extra ones added', as
 });
 
 test('syncPeriods: periods no longer needed are unlinked, never deleted', async () => {
-  const calls = await capture(() => S.syncPeriods('u-token', 'recR1',
+  const calls = await capture(() => S.syncPeriods(session, 'recR1',
     [have('recP1', '2027-03-25', '2027-03-25'), have('recP2', '2027-03-29', '2027-03-29'), have('recP3', '2027-03-31', '2027-03-31')],
     days('2027-03-25')));
   assert.ok(calls.every((c) => c.op !== 'batch_delete'));
@@ -156,12 +169,12 @@ test('period times: whole days 00:00-23:59, halves split at 12:00 (Singapore tim
 
 test('syncPeriods: a period stored without times is rewritten with them', async () => {
   const old = { ...have('recP1', '2027-03-25', '2027-03-25'), startMs: ms('2027-03-25'), endMs: ms('2027-03-25') };
-  const calls = await capture(() => S.syncPeriods('u-token', 'recR1', [old], days('2027-03-25')));
+  const calls = await capture(() => S.syncPeriods(session, 'recR1', [old], days('2027-03-25')));
   assert.deepEqual(calls.map((c) => c.op), ['batch_update']);
   assert.equal(calls[0].body.records[0].record_id, 'recP1');
   assert.equal(calls[0].body.records[0].fields[PF.end], ms('2027-03-25', '23:59'));
   const right = { ...old, endMs: ms('2027-03-25', '23:59') };
-  assert.deepEqual(await capture(() => S.syncPeriods('u-token', 'recR1', [right], days('2027-03-25'))), []);
+  assert.deepEqual(await capture(() => S.syncPeriods(session, 'recR1', [right], days('2027-03-25'))), []);
 });
 
 test('maskLarkIds and callLabel: logs never show full IDs', () => {
@@ -170,4 +183,107 @@ test('maskLarkIds and callLabel: logs never show full IDs', () => {
   assert.match(line, /0001/);
   assert.equal(S.callLabel('/open-apis/bitable/v1/apps/basTESTTOKEN0001/tables/tblPERIODS000001/records/search?page_size=500'),
     'Leave periods: records/search');
+});
+
+// ---------- entitlements: reading rows, history window, projection ----------
+const { NF } = S;
+const entRow = (more = {}) => ({
+  record_id: 'recENT0001',
+  fields: {
+    [NF.employee]: [{ id: 'ou_applicant0001', name: 'Mei' }],
+    [NF.leaveType]: 'Annual leave', [NF.workYear]: 2026, [NF.annualEntitlement]: 14,
+    [NF.proratedEntitlement]: 6.6, [NF.accrualDenominator]: 12, [NF.expiresOn]: 'End Date',
+    [NF.startDate]: ms('2026-07-15'), [NF.endDate]: ms('2026-12-31'),
+    ...more,
+  },
+});
+
+test('entitlementFromRow: Carry Forward Cap is a number of 0 or more, else none', () => {
+  const cap = (v) => S.entitlementFromRow(entRow({ [NF.carryForwardCap]: v })).carryForwardCap;
+  assert.equal(cap(10), 10);
+  assert.equal(cap(0), 0);
+  assert.equal(cap('10'), 10);
+  assert.equal(cap(undefined), null);
+  assert.equal(cap(''), null);
+  assert.equal(cap('ten'), null);
+  assert.equal(cap(-1), null);
+  const e = S.entitlementFromRow(entRow());
+  assert.deepEqual([e.workYear, e.start, e.end, e.expiresOn, e.employeeIds], [2026, '2026-07-15', '2026-12-31', 'endDate', ['ou_applicant0001']]);
+});
+
+test('requests are loaded far enough back for carry forward', () => {
+  const e = (more) => S.entitlementFromRow(entRow(more));
+  assert.equal(S.validityMonthsOf(e({ [NF.carryForwardCap]: 10 })), 24);
+  assert.equal(S.validityMonthsOf(e({ [NF.carryForwardCap]: 10, [NF.expiresOn]: 'Validity (months)' })), 24); // the cap decides
+  assert.equal(S.validityMonthsOf(e({})), 12); // End Date 31 Dec of the work year
+  assert.equal(S.validityMonthsOf(e({ [NF.expiresOn]: 'Validity (months)' })), 0); // blank months: none
+  assert.equal(S.longestValidityOf([]), 0);
+  assert.equal(S.validityMonthsOf(e({ [NF.expiresOn]: 'Validity (months)', [NF.validityMonths]: 6 })), 6);
+  assert.equal(S.longestValidityOf([e({}), e({ [NF.carryForwardCap]: 10 })]), 24);
+  // Two periods of 24 months before 1 Jan of this year: four years of requests.
+  const y = Number(new Date().toISOString().slice(0, 4));
+  assert.equal(S.requestsCutoff(24).slice(0, 4), String(y - 4));
+});
+
+test('projectedBalances: approved and pending leave both count, carried days included', () => {
+  const me = 'ou_applicant0001';
+  const ents = [
+    S.entitlementFromRow(entRow({ [NF.carryForwardCap]: 10 })),
+    S.entitlementFromRow(entRow({ [NF.workYear]: 2027, [NF.proratedEntitlement]: 14, [NF.startDate]: ms('2027-01-01'), [NF.endDate]: ms('2027-12-31'), [NF.carryForwardCap]: 10 })),
+  ];
+  const req = (status, ...dayList) => ({ id: status, leaveType: 'Annual leave', status, applicantIds: [me], dayList });
+  const taken = req('Approved', ...['2026-10-01', '2026-10-02', '2026-10-03', '2026-10-04'].map((date) => ({ date, part: 'full' })), { date: '2026-11-02', part: 'AM' });
+  const [p] = S.projectedBalances(me, ents, [taken], '2027-03-15');
+  assert.ok(Math.abs(p.projected - 5.6) < 1e-6, p.projected);
+  const [q] = S.projectedBalances(me, ents, [taken, req('Pending approval', { date: '2027-01-04', part: 'AM' })], '2027-03-15');
+  assert.ok(Math.abs(q.projected - 5.1) < 1e-6, q.projected);
+});
+
+test('entitlementFromRow: Expires on and Requires Attachment are matched to their two options exactly', () => {
+  const e = (more) => S.entitlementFromRow(entRow(more));
+  assert.equal(e({ [NF.expiresOn]: 'End Date' }).expiresOn, 'endDate');
+  assert.equal(e({ [NF.expiresOn]: 'Validity (months)' }).expiresOn, 'validity');
+  assert.equal(e({ [NF.expiresOn]: undefined }).expiresOn, null);      // blank: no expiry, no default
+  assert.equal(e({ [NF.expiresOn]: 'Extended' }).expiresOn, null);     // not one of the two options
+  assert.equal(e({ [NF.requiresAttachment]: 'Y' }).requiresAttachment, true);
+  assert.equal(e({ [NF.requiresAttachment]: 'N' }).requiresAttachment, false);
+  assert.equal(e({ [NF.requiresAttachment]: undefined }).requiresAttachment, false);
+  assert.equal(e({ [NF.requiresAttachment]: 'Yes' }).requiresAttachment, false); // old option name
+  assert.equal(e({ [NF.validityMonths]: undefined }).validityMonths, null);
+});
+
+// ---------- writes are made as the app ----------
+test('writes use the app token, never the signed-in person\'s', async () => {
+  const calls = await capture(async () => {
+    await S.syncPeriods(session, 'recNEW', [], days('2027-03-25'));
+    await S.createRecord(session, { [F.status]: 'Pending approval' });
+    await S.updateRecord(session, 'recR1', { [F.status]: 'Approved' });
+    await S.uploadAttachment({ name: 'mc.pdf', type: 'application/pdf', bytes: Buffer.from('x') });
+  });
+  assert.equal(calls.length, 4);
+  for (const c of calls) assert.equal(c.auth, 'Bearer t-app');
+});
+
+test('every write to Leave requests names the signed-in person in Actioned By', async () => {
+  const calls = await capture(async () => {
+    await S.createRecord(session, { [F.status]: 'Pending approval' });
+    await S.updateRecord(session, 'recR1', { [F.status]: 'Approved' });
+  });
+  for (const c of calls) {
+    assert.equal(c.table, 'tblREQUESTS00001');
+    assert.deepEqual(c.body.fields[F.actionedBy], [{ id: session.openId }]);
+  }
+  // Leave periods rows are written with their request; Actioned By is on the request only.
+  const [periods] = await capture(() => S.syncPeriods(session, 'recNEW', [], days('2027-03-25')));
+  assert.ok(periods.body.records.every((r) => !(F.actionedBy in r.fields)));
+});
+
+test('the app token is fetched once and reused until it is near expiry', async () => {
+  S.resetAppToken();
+  appTokenRequests = 0;
+  await capture(async () => {
+    await S.updateRecord(session, 'recR1', { [F.status]: 'Approved' });
+    await S.updateRecord(session, 'recR2', { [F.status]: 'Approved' });
+  });
+  assert.equal(appTokenRequests, 1);
 });

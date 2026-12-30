@@ -21,7 +21,8 @@
     "cancelReason": "Cancellation remarks",
     "cancelDecision": "Cancellation approval/rejection remarks",
     "attachment": "Application attachment",
-    "periods": "Leave Periods"
+    "periods": "Leave Periods",
+    "actionedBy": "Actioned By"
   },
   "_leavePeriodFields": "Field names in the Leave periods table (LARK_BASE_LEAVE_PERIODS_TABLE_ID): one row per run of back-to-back leave days of a request. request = the link to its Leave Requests row (two-way; its other side is fields.periods). start and end = the first and last day; startHalf = 'PM' when the first day is afternoon only, endHalf = 'AM' when the last day is morning only (option names in halves). applicant, status and leaveType are lookups through the link, used to find leave by person, date and status.",
   "leavePeriodFields": {
@@ -39,7 +40,7 @@
     "AM": "AM",
     "PM": "PM"
   },
-  "_statuses": "Status option names in the Leave requests table. Matched ignoring capitalisation; the app writes the Base's own spelling. Optional ones (Withdrawn, Returned, Taken) switch on when the option exists.",
+  "_statuses": "Status option names in the Leave requests table. Matched ignoring capitalisation; the app writes the Base's own spelling. All are required except those in optionalStatuses: if a required option is missing from the Base, the app stops with an error naming it.",
   "statuses": {
     "pending": "Pending approval",
     "approved": "Approved",
@@ -47,9 +48,9 @@
     "cancelled": "Cancelled",
     "withdrawn": "Withdrawn",
     "cancellationPending": "Pending cancellation",
-    "returned": "Returned",
-    "taken": "Taken"
+    "returned": "Returned"
   },
+  "optionalStatuses": ["returned"],
   "employeeFields": {
     "user": "Lark user",
     "approvers": "Approvers",
@@ -67,14 +68,18 @@
     "validityMonths": "Validity (months)",
     "expiresOn": "Expires on",
     "requiresAttachment": "Requires Attachment",
+    "carryForwardCap": "Carry Forward Cap",
     "chineseName": "Chinese name"
   },
-  "_entitlementRules": "Expires on (single choice) decides when each allocation stops being in effect: 'Validity (months)' = the Validity (months) on its row, counted from its allocation date (allocationValidityMonths when that cell is blank); 'End Date' = the row's End Date (the last day in effect). Blank Expires on works as 'Validity (months)'. Requires Attachment = 'Yes' means a request of that leave type must carry an attachment; the row whose Start Date to End Date covers the request's start date decides. Leave days are the calendar days of the request's Leave periods (a half day at either end counts 0.5) and are taken from the earliest-expiring allocation in effect on each day. Requests in consumingStatuses use entitlement; pendingStatuses are shown as pending only. A leave type is checked against entitlements only for employees who have a Leave entitlements row for it.",
-  "allocationValidityMonths": 12,
+  "_entitlementOptions": "The two options of the single-choice columns Expires on and Requires Attachment, as named in the Base.",
+  "entitlementOptions": {
+    "expiresOn": { "validity": "Validity (months)", "endDate": "End Date" },
+    "requiresAttachment": { "yes": "Y", "no": "N" }
+  },
+  "_entitlementRules": "Expires on (single choice) decides when each allocation stops being in effect: 'Validity (months)' = the Validity (months) on its row, counted from its allocation date; 'End Date' = the row's End Date (the last day in effect). A row without a usable expiry (Expires on blank, Validity (months) blank with 'Validity (months)', or no End Date with 'End Date') gives no leave: there is no default. Carry Forward Cap (number) decides over Expires on: the row's allocations stay in effect until its End Date (Validity (months) doesn't apply), and what's left then, up to the cap, carries into the next year as one allocation from 1 Jan, in effect until 31 Dec of that year. Carried days are used before the year's own allocations and can't carry again. 0 = nothing carries; blank = no carry forward (Expires on applies). Requires Attachment = 'Y' means a request of that leave type must carry an attachment; the row whose Start Date to End Date covers the request's start date decides. Leave days are the calendar days of the request's Leave periods (a half day at either end counts 0.5) and are taken from the earliest-expiring allocation in effect on each day. Requests in consumingStatuses use entitlement; pendingStatuses are shown as pending only. A leave type is checked against entitlements only for employees who have a Leave entitlements row for it.",
   "consumingStatuses": [
     "Approved",
-    "Pending cancellation",
-    "Taken"
+    "Pending cancellation"
   ],
   "pendingStatuses": [
     "Pending approval"

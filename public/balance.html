@@ -43,7 +43,6 @@
     <div id="mine"></div>
 
 
-    <p class="muted" id="missing"></p>
   </main>
 
   <script>
@@ -111,20 +110,19 @@
     function breakdownTable(t) {
       if (!t.breakdown.length) return `<p class="muted">${T('bal.noAllocations')}</p>`;
       const rows = t.breakdown.map((b) => `<tr>
-        <td>${esc(monthLabel(b.allocated))}${b.allocated.slice(8) !== '01' ? ` <span class="muted">${esc(T('bal.fromDate', { date: fmtDate(b.allocated) }))}</span>` : ''}</td>
+        <td>${b.carried ? esc(T('bal.carriedFrom', { year: b.workYear }))
+          : esc(monthLabel(b.allocated)) + (b.allocated.slice(8) !== '01' ? ` <span class="muted">${esc(T('bal.fromDate', { date: fmtDate(b.allocated) }))}</span>` : '')}</td>
         <td class="num">${n2(b.amount)}</td>
         <td class="num ${b.used > 1e-9 ? '' : 'used0'}">${n2(b.used)}</td>
         <td class="num ${b.booked > 1e-9 ? '' : 'used0'}">${n2(b.booked)}</td>
         <td class="num ${b.pending > 1e-9 ? '' : 'used0'}">${n2(b.pending)}</td>
         <td class="num"><b>${n2(b.remaining)}</b></td>
-        <td>${esc(fmtDate(addDaysStr(b.expires, -1)))}</td>
       </tr>`).join('');
       const sum = (k) => t.breakdown.reduce((s, b) => s + b[k], 0);
-      return `<table><thead><tr><th>${T('th.allocationMonth')}</th><th class="num">${T('th.allocated')}</th><th class="num">${T('th.taken')}</th><th class="num">${T('th.bookedAhead')}</th><th class="num">${T('th.pending')}</th><th class="num">${T('th.remaining')}</th><th>${T('th.inEffectUntil')}</th></tr></thead>
+      return `<table><thead><tr><th>${T('th.allocationMonth')}</th><th class="num">${T('th.allocated')}</th><th class="num">${T('th.taken')}</th><th class="num">${T('th.bookedAhead')}</th><th class="num">${T('th.pending')}</th><th class="num">${T('th.remaining')}</th></tr></thead>
         <tbody>${rows}</tbody>
-        <tfoot><tr><td>${T('common.total')}</td><td class="num">${n2(sum('amount'))}</td><td class="num">${n2(sum('used'))}</td><td class="num">${n2(sum('booked'))}</td><td class="num">${n2(sum('pending'))}</td><td class="num">${n2(sum('remaining'))}</td><td></td></tr></tfoot></table>`;
+        <tfoot><tr><td>${T('common.total')}</td><td class="num">${n2(sum('amount'))}</td><td class="num">${n2(sum('used'))}</td><td class="num">${n2(sum('booked'))}</td><td class="num">${n2(sum('pending'))}</td><td class="num">${n2(sum('remaining'))}</td></tr></tfoot></table>`;
     }
-    const addDaysStr = (s, n) => { const d = new Date(s + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
 
     document.addEventListener('click', (e) => {
       const card = e.target.closest('button[data-toggle]');
@@ -151,10 +149,6 @@
             ? `<a href="/apply?leave=${encodeURIComponent(r.id)}">${actionLabel(a)}</a>`
             : `<button data-act="${a}" data-id="${r.id}">${actionLabel(a)}</button>`).join('')}</div></td>
         </tr>`).join('')}</tbody></table>` : `<p class="muted">${T('bal.noRequests', { link: `<a href="/apply">${esc(T('bal.applyForLeave'))}</a>` })}</p>`;
-
-      $('missing').textContent = s.missingStatuses.length
-        ? T('bal.missingStatuses', { list: s.missingStatuses.join(', ') })
-        : '';
     }
 
     async function act(id, action) {

@@ -44,7 +44,6 @@
     .panel .buttons { flex-wrap: wrap; }
     .result { font-size: 13px; }
     .result table { font-size: 12px; }
-    .proj td.until { white-space: nowrap; }
     .hint { font-size: 12px; color: var(--muted); font-weight: normal; }
 
     /* Chosen days */
@@ -103,7 +102,6 @@
     // ---------- date helpers (UTC, 'YYYY-MM-DD') ----------
     const P = (s) => new Date(s + 'T00:00:00Z');
     const F = (d) => d.toISOString().slice(0, 10);
-    const plusDays = (s, n) => { const d = P(s); d.setUTCDate(d.getUTCDate() + n); return F(d); };
     const monthOf = (s) => s.slice(0, 8) + '01';
 
     // ---------- calendar ----------
@@ -268,9 +266,8 @@
           ${p ? `<div class="proj">${esc(T('apply.projectedOn', { date: fmtDate(projection.date) }))}<b>${n2(p.projected)}</b>
             ${T('apply.afterBooked')}
             ${p.breakdown.length ? `<details><summary>${T('apply.madeUpOf')}</summary><table>
-              <thead><tr><th>${T('th.allocation')}</th><th class="num">${T('th.allocated')}</th><th class="num">${T('th.left')}</th><th>${T('th.until')}</th></tr></thead><tbody>
-              ${p.breakdown.filter((x) => x.remaining > 0.005).map((x) => `<tr><td>${esc(monthName(x.allocated))}</td><td class="num">${n2(x.amount)}</td><td class="num">${n2(x.remaining)}</td>
-                <td class="until">${esc(shortDate(plusDays(x.expires, -1)))}</td></tr>`).join('')}
+              <thead><tr><th>${T('th.allocation')}</th><th class="num">${T('th.allocated')}</th><th class="num">${T('th.left')}</th></tr></thead><tbody>
+              ${p.breakdown.filter((x) => x.remaining > 0.005).map((x) => `<tr><td>${esc(x.carried ? T('bal.carriedFrom', { year: x.workYear }) : monthName(x.allocated))}</td><td class="num">${n2(x.amount)}</td><td class="num">${n2(x.remaining)}</td></tr>`).join('')}
               </tbody></table></details>` : ''}</div>` : ''}
         </div>`;
       }).join('');

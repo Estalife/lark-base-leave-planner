@@ -22,13 +22,14 @@ function addMonths(s, n) {
 const ymd = (y, m, d) => fmt(new Date(Date.UTC(y, m - 1, d)));
 
 // ---------- expiry ----------
-// First day an allocation (given on `date`) is no longer in effect.
-// expiresOn 'endDate': the day after the entitlement's End Date.
-// Otherwise ('validity' or blank): `validityMonths` from the allocation date
-// (the row's own, else `defaultMonths`).
-function expiryOf(ent, date, defaultMonths) {
-  if (ent.expiresOn === 'endDate' && ent.end) return addDays(ent.end, 1);
-  return addMonths(date, ent.validityMonths || defaultMonths);
+// First day an allocation (given on `date`) is no longer in effect, from the row alone:
+// expiresOn 'endDate': the day after its End Date; 'validity': its Validity (months) after the
+// allocation date. No default: a row without either (blank Expires on, blank months, no End
+// Date) has no expiry (null), and its allocations aren't used.
+function expiryOf(ent, date) {
+  if (ent.expiresOn === 'endDate') return ent.end ? addDays(ent.end, 1) : null;
+  if (ent.expiresOn === 'validity') return ent.validityMonths > 0 ? addMonths(date, ent.validityMonths) : null;
+  return null;
 }
 
 // Whether a request of this leave type starting on `date` needs an attachment: decided by
@@ -125,28 +126,80 @@ function periodDays(p) {
   return out;
 }
 
+// ---------- tranches ----------
+// One tranche per allocation, across all work years of one leave type.
+//
+// Carry forward: a row with a Carry Forward Cap (carryForwardCap, a number) and an End Date.
+// The cap decides: its allocations stay in effect until its End Date whatever Expires on says
+// (Validity (months) doesn't apply), and what's left of them then, up to the cap, carries into
+// the next year as one tranche from 1 Jan (or the day after End Date, if later) until 31 Dec of
+// that year. Carried days can't carry again: only the row's own allocations feed it.
+//
+// The carried amount isn't fixed up front, so leave can be counted in any order: a carried
+// tranche has `cap` and `source` (the row's own allocations), and what's left of it is
+//   min(cap - spent on it, what's left of its source)
+// Leave taken from it is also marked on its source (latest allocation first), so the year's own
+// leave can't be spent twice: leave booked next year on carried days keeps that much of this
+// year's leave set aside.
+const ALLOC_FIELDS = ['used', 'booked', 'pending'];
+const spentOf = (t) => t.used + t.booked + t.pending;
+function leftOf(t) {
+  if (!t.carried) return t.amount - spentOf(t);
+  return Math.max(0, Math.min(t.cap - spentOf(t), t.source.reduce((s, x) => s + leftOf(x), 0)));
+}
+const carriesForward = (ent) => Number.isFinite(ent.carryForwardCap) && ent.carryForwardCap >= 0
+  && !!ent.end && ent.workYear > 0;
+function makeTranches(entitlements) {
+  const out = [];
+  for (const ent of entitlements) {
+    const carries = carriesForward(ent);
+    const own = allocationSchedule(ent).map((a) => ({
+      workYear: ent.workYear, date: a.date, amount: a.amount,
+      // first day it's no longer in effect
+      expires: carries ? addDays(ent.end, 1) : expiryOf(ent, a.date),
+      used: 0,     // taken: approved leave dated on or before today
+      booked: 0,   // approved leave dated after today
+      pending: 0,  // leave awaiting approval, any date
+    })).filter((t) => t.expires);
+    out.push(...own);
+    if (carries && ent.carryForwardCap > 0 && own.length) {
+      // Starts once the row's own allocations have expired, so the two never overlap.
+      const from = [ymd(ent.workYear + 1, 1, 1), addDays(ent.end, 1)].sort().pop();
+      out.push({ workYear: ent.workYear, carried: true, date: from, expires: ymd(ent.workYear + 2, 1, 1),
+        cap: ent.carryForwardCap, source: own, used: 0, booked: 0, pending: 0 });
+    }
+  }
+  return out.sort((a, b) => a.date.localeCompare(b.date));
+}
+// Tranches in effect on `date` with something left, in order of use: earliest-expiring first,
+// carried before the year's own allocations, then by allocation date.
+const usableOn = (tranches, date) => tranches
+  .filter((t) => t.date <= date && date < t.expires && leftOf(t) > EPS)
+  .sort((a, b) => a.expires.localeCompare(b.expires) || (b.carried ? 1 : 0) - (a.carried ? 1 : 0) || a.date.localeCompare(b.date));
+// Take up to `need` days from tranche t as kind ('used' | 'booked' | 'pending'); returns the amount taken.
+function takeFrom(t, need, kind) {
+  const x = Math.min(need, leftOf(t));
+  if (x <= EPS) return 0;
+  t[kind] += x;
+  if (t.carried) {
+    let rest = x;
+    for (const s of [...t.source].sort((a, b) => b.date.localeCompare(a.date))) {
+      const y = Math.min(rest, leftOf(s));
+      s[kind] += y;
+      rest -= y;
+      if (rest <= EPS) break;
+    }
+  }
+  return x;
+}
+
 // ---------- balances ----------
 // entitlements: this employee's rows for ONE leave type.
 // requests: this employee's requests for that leave type (normalized: start, end, halves, status).
-// opts: { today, validityMonths, consumingStatuses: [names], isWorkingDay }
+// opts: { today, consumingStatuses: [names], pendingStatuses: [names], isWorkingDay }
 function leaveTypeBalance(entitlements, requests, opts) {
-  const { today, validityMonths, consumingStatuses } = opts;
-
-  // Allocations ("tranches") across all work years.
-  const tranches = [];
-  for (const ent of entitlements) {
-    for (const a of allocationSchedule(ent)) {
-      tranches.push({
-        workYear: ent.workYear, date: a.date, amount: a.amount,
-        expires: expiryOf(ent, a.date, validityMonths), // first day it's no longer in effect
-        used: 0,     // taken: approved leave dated on or before today
-        booked: 0,   // approved leave dated after today
-        pending: 0,  // leave awaiting approval, any date
-
-      });
-    }
-  }
-  tranches.sort((a, b) => a.date.localeCompare(b.date));
+  const { today, consumingStatuses } = opts;
+  const tranches = makeTranches(entitlements);
 
   // Approved leave consumes entitlement whatever its date: taken (on or before today)
   // or booked (after today). Pending leave is set aside too, so the applicable balance is
@@ -175,18 +228,14 @@ function leaveTypeBalance(entitlements, requests, opts) {
   const utilisedDays = approvedDays.filter((d) => d.date <= today);
 
   // In date order, each leave day uses the earliest-expiring allocation in effect on that day.
-  const left = (t) => t.amount - t.used - t.booked - t.pending;
+  const left = leftOf;
   let unfunded = 0;
   const unfundedDays = [];
   for (const d of heldDays) {
     let need = d.portion;
-    const usable = tranches
-      .filter((t) => t.date <= d.date && d.date < t.expires && left(t) > EPS)
-      .sort((a, b) => a.expires.localeCompare(b.expires) || a.date.localeCompare(b.date));
-    for (const t of usable) {
-      const take = Math.min(need, left(t));
-      if (d.pending) t.pending += take; else if (d.date <= today) t.used += take; else t.booked += take;
-      need -= take;
+    const kind = d.pending ? 'pending' : d.date <= today ? 'used' : 'booked';
+    for (const t of usableOn(tranches, d.date)) {
+      need -= takeFrom(t, need, kind);
       if (need <= EPS) break;
     }
     if (need > EPS && !d.pending) {
@@ -200,7 +249,7 @@ function leaveTypeBalance(entitlements, requests, opts) {
   const applicable = inEffect.reduce((s, t) => s + left(t), 0);
   const utilisedThisYear = utilisedDays.filter((d) => d.date.slice(0, 4) === year).reduce((s, d) => s + d.portion, 0);
   const outstanding = tranches
-    .filter((t) => String(t.workYear) === year && t.date > today)
+    .filter((t) => !t.carried && String(t.workYear) === year && t.date > today)
     .reduce((s, t) => s + t.amount, 0);
 
   return {
@@ -212,7 +261,10 @@ function leaveTypeBalance(entitlements, requests, opts) {
     unfunded,
     unfundedDays,
     breakdown: inEffect.map((t) => ({
-      workYear: t.workYear, allocated: t.date, amount: t.amount, used: t.used, booked: t.booked, pending: t.pending,
+      workYear: t.workYear, allocated: t.date, carried: !!t.carried,
+      // a carried tranche's amount is what carried over: spent on it plus what's left
+      amount: t.carried ? spentOf(t) + left(t) : t.amount,
+      used: t.used, booked: t.booked, pending: t.pending,
       remaining: left(t), expires: t.expires,
     })),
     tranches,
@@ -220,32 +272,21 @@ function leaveTypeBalance(entitlements, requests, opts) {
 }
 
 // ---------- request validation ----------
-function buildTranches(entitlements, validityMonths) {
-  const out = [];
-  for (const ent of entitlements) {
-    for (const a of allocationSchedule(ent)) {
-      out.push({ workYear: ent.workYear, date: a.date, amount: a.amount, expires: expiryOf(ent, a.date, validityMonths), spent: 0 });
-    }
-  }
-  return out.sort((a, b) => a.date.localeCompare(b.date));
-}
 
 // Run `existing` days through the allocations first (date order), then `added` days.
 // Each added day reports what was available on that day after existing leave and the
 // earlier added days. Used for display; it matches the balance page's figures.
-function availability(tranches, existing, added) {
-  const ts = tranches.map((t) => ({ ...t, spent: 0 }));
-  const left = (t) => t.amount - t.spent;
+// `ts`: fresh tranches from makeTranches (they get spent).
+function availability(ts, existing, added) {
   const take = (d) => {
-    const inEffect = ts.filter((t) => t.date <= d.date && d.date < t.expires);
-    const available = inEffect.reduce((s, t) => s + left(t), 0);
+    const usable = usableOn(ts, d.date);
+    const available = usable.reduce((s, t) => s + leftOf(t), 0);
     let need = d.portion;
     const from = [];
-    for (const t of inEffect.filter((t) => left(t) > EPS).sort((a, b) => a.expires.localeCompare(b.expires) || a.date.localeCompare(b.date))) {
-      const x = Math.min(need, left(t));
-      t.spent += x;
+    for (const t of usable) {
+      const x = takeFrom(t, need, 'used');
       need -= x;
-      from.push({ allocated: t.date, amount: x, expires: t.expires });
+      from.push({ allocated: t.date, carried: !!t.carried, amount: x, expires: t.expires });
       if (need <= EPS) break;
     }
     return { available, covered: d.portion - Math.max(0, need), from };
@@ -260,7 +301,7 @@ function availability(tranches, existing, added) {
 
 // req: { leaveType, dayList: [{ date, part }], start (first day) }
 // ctx: { today, entitlements (this employee, all types), requests (this employee, normalized),
-//        excludeId, leaveTypes, reservingStatuses, validityMonths }
+//        excludeId, leaveTypes, reservingStatuses }
 // A leave type is checked against entitlements when the employee has at least one
 // Leave entitlements row for it; types without rows (e.g. unpaid) aren't limited.
 // No notice or booking-window limits: leave can be booked ahead or after the fact.
@@ -293,7 +334,7 @@ function validateRequest(req, ctx) {
   let perDay = [];
   const checked = ctx.entitlements.some((e) => e.leaveType === req.leaveType);
   if (checked && days.length) {
-    const tranches = buildTranches(ctx.entitlements.filter((e) => e.leaveType === req.leaveType), ctx.validityMonths);
+    const tranches = makeTranches(ctx.entitlements.filter((e) => e.leaveType === req.leaveType));
     const existing = active.filter((r) => r.leaveType === req.leaveType).flatMap((r) => leaveDays(r));
     perDay = availability(tranches, existing, days);
     const short = perDay.filter((p) => !p.ok);
@@ -318,4 +359,4 @@ function validateRequest(req, ctx) {
 
 const isDate = (x) => typeof x === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(x) && fmt(parse(x)) === x;
 
-module.exports = { allocationSchedule, leaveDays, dayRuns, periodDays, leaveTypeBalance, validateRequest, addMonths, addDays, isDate, expiryOf, requiresAttachment };
+module.exports = { carriesForward, allocationSchedule, leaveDays, dayRuns, periodDays, leaveTypeBalance, validateRequest, addMonths, addDays, isDate, expiryOf, requiresAttachment };

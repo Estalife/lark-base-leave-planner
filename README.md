@@ -39,13 +39,15 @@ All figures come from Base records; no balance is stored.
     - `1`: all at the start of the year.
   - A part year is pro-rated using the row's start date. The first, pro-rated allocation also takes any rounding difference, so the allocations add up to the row's Pro-rated Entitlement and every later one is a full installment.
 - **Expires on** sets how long each allocation stays in effect:
-  - **Validity (months):** that many months from the date it's allocated. If Validity (months) is blank, the default is 12 months.
+  - **Validity (months):** that many months from the date it's allocated, as set in the row's Validity (months).
   - **End Date:** until the row's End Date, inclusive.
-  - If Expires on is blank, Validity (months) applies.
+  - There's no default. A row with Expires on blank, or Validity (months) with no months filled in, gives no leave until it's fixed.
 - **Leave uses the allocation that expires first** among those in effect on each leave day.
 - **Approved and pending leave both hold their allocations.** A new request can only use what's left. To free up allocations held by future leave, cancel that leave first.
 - **People can only apply for leave types they have an entitlement row for.** To offer a type such as unpaid leave, give the person a row for it.
-- **Requires Attachment** set to Yes means a request of that type must include a file. The row whose Start Date to End Date covers the leave's start date decides.
+- **Carry Forward Cap** (number) takes priority over Expires on. The row's leave stays in effect until its End Date (Validity (months) doesn't apply), and whatever is left, up to the cap, carries into the next year until 31 Dec of that year. Carried-forward days are used before the new year's own leave and can't carry again. 0 means nothing carries over; blank means no carry-forward, and Expires on applies.
+  - Set Expires on to End Date on rows with a cap anyway, so the row doesn't say two different things.
+- **Requires Attachment** set to Y means a request of that type must include a file. The row whose Start Date to End Date covers the leave's start date decides.
 
 ## Lark Base setup
 
@@ -53,13 +55,13 @@ The app uses five tables in one Base. Field names must match the ones below; cap
 
 | Table | Fields |
 |---|---|
-| Leave requests | Applicant, Leave type, Leave Periods (two-way link to Leave periods), Status, Application remarks, Approved at, Application approval/rejection remarks, Cancellation remarks, Cancellation approval/rejection remarks, Application attachment |
+| Leave requests | Applicant, Leave type, Leave Periods (two-way link to Leave periods), Status, Application remarks, Approved at, Application approval/rejection remarks, Cancellation remarks, Cancellation approval/rejection remarks, Application attachment, Actioned By (person) |
 | Leave periods | Leave Request (the other side of the link), Leave Period Start, Leave Period End, Start AM/PM, End AM/PM, and three lookups through the link: Applicant, Status, Leave Type |
 | Employees | Lark user, Approvers (one or more people), Joined Date |
-| Leave entitlements | Employee, Leave type, Work Year, Annual Entitlement, Start Date, End Date, Pro-rated Entitlement, Accrual Denominator, Validity (months), Expires on, Requires Attachment |
+| Leave entitlements | Employee, Leave type, Work Year, Annual Entitlement, Start Date, End Date, Pro-rated Entitlement, Accrual Denominator, Validity (months), Expires on, Requires Attachment, Carry Forward Cap |
 | Public Holidays | PH_ID (shown on the calendar), Title, Start date, End date |
 
-**Options on Leave entitlements:** Expires on is a single choice of `Validity (months)` or `End Date`. Requires Attachment is a single choice of `Yes` or `No`.
+**Options on Leave entitlements:** Expires on is a single choice of `Validity (months)` or `End Date`. Requires Attachment is a single choice of `Y` or `N`. These option names are set in `entitlementOptions` in [leave-config.json](leave-config.json).
 
 **Optional on Leave entitlements:** a text field **Chinese name** gives the leave type's name in Chinese, shown when the app is in Chinese. Without it, leave types keep their Base name.
 
@@ -67,22 +69,22 @@ The app uses five tables in one Base. Field names must match the ones below; cap
 
 **Nothing is deleted:** cancelled, withdrawn and rejected leave keeps its period rows as history. A period no longer needed after a resubmission is unlinked from its request, not deleted.
 
-**Status options** on Leave requests: Pending approval, Approved, Rejected, Cancelled, Withdrawn, Pending cancellation, Returned, Taken.
+**Status options** on Leave requests, all required: Pending approval, Approved, Rejected, Cancelled, Pending cancellation, Withdrawn (a pending request the employee pulled back). If one is missing, the app stops with an error naming it. Optional: Returned (lets approvers return a request for changes).
 
 **Teams:** a person's team is their approvers plus everyone who shares one of those approvers.
 
 ## Lark app setup
 
 1. In the [Lark Developer Console](https://open.larksuite.com/app), create a custom app and add the Web App feature.
-2. Under **Permissions & Scopes**, enable these permissions for **user** identity, then publish a version:
-   - `base:record:retrieve`
-   - `base:record:create`
-   - `base:record:update`
-   - `base:field:read`
-   - `bitable:app` (needed to upload attachments)
+2. Under **Permissions & Scopes**, enable these, then publish a version:
+   - For **user** identity (reading only): `base:record:retrieve`, `base:record:read`, `base:field:read`, `bitable:app:readonly` (also used to open attachments).
+   - For **app** identity (writing): `base:record:create`, `base:record:update`, `bitable:app` (also used to upload attachments).
 3. Under **Security Settings**, add the app's address to both **Redirect URLs** and **H5 Trusted Domains**. Set the same address as the Web App's homepage.
+4. Add the app to the Base as a collaborator that can edit. With advanced permissions, give it a role that can read, add and edit **Leave requests** and **Leave periods**.
 
-The app reads and writes the Base as the signed-in user, so each person needs access to the Base. Its queries only ask for rows related to that person:
+**Who can change what.** People read the Base as themselves, but every change (submitting, withdrawing, cancelling, approving, rejecting) is written by the app, after the server checks who is acting and that the action is allowed. Give employees and approvers read-only roles on Leave requests and Leave periods, so nobody can change their own leave in the Base directly. Every change to a request records the person behind it in **Actioned By**; the Base's own Modified by and record history show the app.
+
+The app reads the Base as the signed-in user, so each person needs read access to the Base. Its queries only ask for rows related to that person:
 
 - **Employees:** their own row and their team's.
 - **Leave entitlements:** their own rows.

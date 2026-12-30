@@ -111,6 +111,24 @@ async function getAppAccessToken() {
   return json.app_access_token;
 }
 
+// The app's own token (tenant_access_token) for every write to the Base. People sign in with
+// read-only scopes and have read-only roles on Leave requests and Leave periods; the app adds and
+// edits rows only after the server has checked who is acting and that the action is allowed.
+// Cached until five minutes before it expires.
+let appToken = null; // { token, until }
+async function getAppToken() {
+  if (appToken && Date.now() < appToken.until) return appToken.token;
+  const json = await larkFetch('/open-apis/auth/v3/tenant_access_token/internal', {
+    method: 'POST',
+    body: { app_id: APP_ID, app_secret: APP_SECRET },
+  });
+  appToken = { token: json.tenant_access_token, until: Date.now() + Math.max(60, (json.expire || 7200) - 300) * 1000 };
+  return appToken.token;
+}
+const resetAppToken = () => { appToken = null; };
+// Actioned By: the signed-in person behind a write (from their session, never the browser).
+const actedBy = (session) => ({ [F.actionedBy]: [{ id: session.openId }] });
+
 function baseTablePath(suffix, tableId = BASE_TABLE_ID) {
   return `/open-apis/bitable/v1/apps/${encodeURIComponent(BASE_APP_TOKEN)}` +
     `/tables/${encodeURIComponent(tableId)}/${suffix}`;
@@ -242,19 +260,21 @@ async function fetchLeaveFields(token, tableId = BASE_TABLE_ID) {
   return items;
 }
 
-// Create one record. User fields are identified by open_id.
-async function createRecord(token, fields) {
+// Create one Leave requests record, as the app, naming `session`'s person in Actioned By.
+// User fields are identified by open_id.
+async function createRecord(session, fields) {
   const params = new URLSearchParams({ user_id_type: 'open_id', client_token: crypto.randomUUID() });
-  const out = await larkFetch(baseTablePath(`records?${params}`), { method: 'POST', token, body: { fields } });
-  clearQueryCache(token);
+  const out = await larkFetch(baseTablePath(`records?${params}`), { method: 'POST', token: await getAppToken(), body: { fields: { ...fields, ...actedBy(session) } } });
+  clearQueryCache(session.token);
   return out;
 }
 
-// Upload one file into the Base (as the user) for an attachment field; returns its file_token.
+// Upload one file into the Base (as the app) for an attachment field; returns its file_token.
 // Lark's single-request upload takes up to 20 MB.
 // Vercel refuses requests over 4.5 MB; a 3 MB file is about 4 MB once base64-encoded.
 const MAX_ATTACHMENT_BYTES = 3 * 1024 * 1024;
-async function uploadAttachment(token, { name, type, bytes }) {
+async function uploadAttachment({ name, type, bytes }) {
+  const token = await getAppToken();
   const stats = callStats.getStore();
   if (stats) stats.calls++;
   const form = new FormData();
@@ -282,22 +302,23 @@ function cleanAttachment(a) {
   return { file: { name, type: String(a.type || '').slice(0, 100), bytes } };
 }
 
-// Create or update several records of a table in one call
+// Create or update several records of a table in one call, as the app
 // (op: batch_create { records: [{ fields }] }, batch_update { records: [{ record_id, fields }] }).
+// `session`: whose cached reads to clear afterwards.
 // The app never deletes records: cancelled and withdrawn leave keeps its rows as history.
-async function batchWrite(token, tableId, op, body) {
+async function batchWrite(session, tableId, op, body) {
   const params = new URLSearchParams({ user_id_type: 'open_id' });
   if (op === 'batch_create') params.set('client_token', crypto.randomUUID());
-  const out = await larkFetch(baseTablePath(`records/${op}?${params}`, tableId), { method: 'POST', token, body });
-  clearQueryCache(token);
+  const out = await larkFetch(baseTablePath(`records/${op}?${params}`, tableId), { method: 'POST', token: await getAppToken(), body });
+  clearQueryCache(session.token);
   return out;
 }
 
-// Update one record's fields.
-async function updateRecord(token, recordId, fields) {
+// Update one Leave requests record's fields, as the app, naming `session`'s person in Actioned By.
+async function updateRecord(session, recordId, fields) {
   const params = new URLSearchParams({ user_id_type: 'open_id' });
-  const out = await larkFetch(baseTablePath(`records/${encodeURIComponent(recordId)}?${params}`), { method: 'PUT', token, body: { fields } });
-  clearQueryCache(token);
+  const out = await larkFetch(baseTablePath(`records/${encodeURIComponent(recordId)}?${params}`), { method: 'PUT', token: await getAppToken(), body: { fields: { ...fields, ...actedBy(session) } } });
+  clearQueryCache(session.token);
   return out;
 }
 
@@ -308,13 +329,14 @@ const F = { ...LEAVE_CFG.fields };
 const fieldKey = (name) => String(name || '').toLowerCase().replace(/\s+/g, ' ').replace(/\s*\/\s*/g, '/').trim();
 // Also records which configured names the table doesn't have (missingFields), and logs them
 // once with the table's actual field names (names only), so renamed columns are easy to fix.
+const OPTIONAL_FIELDS = new Set(['chineseName']); // fine to leave out of the Base: not logged as missing
 const missingFields = new Map(); // table label -> [configured names not found]
 function resolveFieldNames(fields, target = F, config = LEAVE_CFG.fields, table = 'Leave requests') {
   const byKey = new Map(fields.map((f) => [fieldKey(f.field_name), f.field_name]));
   const missing = [];
   for (const [k, name] of Object.entries(config)) {
     target[k] = byKey.get(fieldKey(name)) || name;
-    if (!byKey.has(fieldKey(name))) missing.push(name);
+    if (!byKey.has(fieldKey(name)) && !OPTIONAL_FIELDS.has(k)) missing.push(name);
   }
   const before = JSON.stringify(missingFields.get(table) || []);
   missingFields.set(table, missing);
@@ -402,7 +424,12 @@ function normalizeRecord(r, periodById = new Map()) {
   const f = r.fields || {};
   const applicants = usersOf(f[F.applicant]);
   // A request's dates are its Leave periods rows only.
-  const periods = linkIdsOf(f[F.periods]).map((id) => periodById.get(id)).filter((p) => p && p.start).map(periodView);
+  // Matched both ways: the request's Leave Periods link, and each period's own Leave Request
+  // link, so a differently named (or missing) link field on Leave requests doesn't lose days.
+  const ids = new Set(linkIdsOf(f[F.periods]));
+  for (const [id, p] of periodById) if (p.requestIds.includes(r.record_id)) ids.add(id);
+  const periods = [...ids].map((id) => periodById.get(id)).filter((p) => p && p.start).map(periodView)
+    .sort((a, b) => a.start.localeCompare(b.start));
   const dayList = daysOfPeriods(periods);
   return {
     id: r.record_id,
@@ -549,7 +576,16 @@ async function loadMyEntitlements(token, me) {
   await resolveEntitlementFields(token);
   const rows = await searchRecords(token, ENTITLEMENTS_TABLE_ID, anyOf([is(NF.employee, me)]), 'entitlements: mine',
     (r) => userIn(r.fields?.[NF.employee], [me]));
-  return rows.map((r) => {
+  return rows.map(entitlementFromRow).filter((e) => e.employeeIds.includes(me));
+}
+// Single-choice options named in leave-config.json (entitlementOptions) -> their key, or null.
+const EO = LEAVE_CFG.entitlementOptions;
+const optionKey = (options, v) => {
+  const t = fieldKey(textOf(v));
+  return Object.keys(options).find((k) => fieldKey(options[k]) === t) || null;
+};
+// One Leave entitlements row -> the entitlement the rules work with.
+function entitlementFromRow(r) {
     const f = r.fields || {};
     return {
       id: r.record_id,
@@ -559,20 +595,27 @@ async function loadMyEntitlements(token, me) {
       annual: parse.numberOf(f[NF.annualEntitlement]),
       prorated: parse.numberOf(f[NF.proratedEntitlement]),
       denominator: parse.numberOf(f[NF.accrualDenominator]),
-      // Blank or invalid: the default in leave-config.json applies.
+      // Blank or invalid: none (no default; with Expires on = Validity (months) the row gives no leave).
       validityMonths: (() => {
         const n = parse.numberOf(f[NF.validityMonths]);
         return Number.isInteger(n) && n > 0 ? n : null;
       })(),
       // 'endDate': allocations stay in effect until End Date. Otherwise (Validity (months) or
       // blank): for Validity (months) from each allocation date.
-      expiresOn: /end/i.test(textOf(f[NF.expiresOn])) ? 'endDate' : 'validity',
-      requiresAttachment: /^\s*yes\s*$/i.test(textOf(f[NF.requiresAttachment])),
+      expiresOn: optionKey(EO.expiresOn, f[NF.expiresOn]), // 'validity' | 'endDate' | null (blank)
+      requiresAttachment: optionKey(EO.requiresAttachment, f[NF.requiresAttachment]) === 'yes',
+      // A number (0 or more): work-year allocations whose remainder carries into the next year,
+      // up to this many days. Blank: no carry forward.
+      carryForwardCap: (() => {
+        const v = f[NF.carryForwardCap];
+        if (v == null || textOf(v).trim() === '') return null;
+        const n = parse.numberOf(v);
+        return Number.isFinite(n) && n >= 0 ? n : null;
+      })(),
       nameZh: textOf(f[NF.chineseName]).trim(),
       start: dateOf(f[NF.startDate]),
       end: dateOf(f[NF.endDate]),
     };
-  }).filter((e) => e.employeeIds.includes(me));
 }
 
 // Leave requests: mine (any status).
@@ -588,18 +631,21 @@ function requestsCutoff(validityMonths) {
   return entitlements.addMonths(jan1, -2 * validityMonths);
 }
 function validityMonthsOf(e) {
+  // Carry forward: own allocations last to the end of the work year, carried ones to the end of
+  // the next: 24 months from 1 Jan of the work year.
+  if (entitlements.carriesForward(e)) return 24;
   if (e.expiresOn === 'endDate' && e.end && e.workYear) {
     const [y, m] = e.end.split('-').map(Number);
     return Math.max(0, (y - e.workYear) * 12 + m);
   }
-  return e.validityMonths || 0;
+  return e.expiresOn === 'validity' ? e.validityMonths || 0 : 0;
 }
 const longestValidityOf = (ents) =>
-  Math.max(LEAVE_CFG.allocationValidityMonths, ...ents.map(validityMonthsOf));
+  Math.max(0, ...ents.map(validityMonthsOf));
 // Each user's longest validity, remembered from their last entitlement read on this server.
 // Only a guess for the first query: answers that need it exact use loadMine(), which checks it.
 const knownValidity = new Map();
-const guessCutoff = (me) => requestsCutoff(knownValidity.get(me) || LEAVE_CFG.allocationValidityMonths);
+const guessCutoff = (me) => requestsCutoff(knownValidity.get(me) || 0);
 
 // Request rows -> requests with their days. Leave periods rows already read (from a search)
 // are reused; any other periods of those requests are read by ID in one call.
@@ -735,7 +781,14 @@ async function loadStatusInfo(token) {
   const options = (name) => (fields.find((f) => f.field_name === name)?.property?.options || []).map((o) => o.name);
   statusOptionNames = new Map(options(F.status).map((o) => [canonicalStatus(o), o]));
   const statusKeys = {};
-  for (const [k, name] of Object.entries(LEAVE_CFG.statuses)) if (statusOptionNames.has(name)) statusKeys[k] = name;
+  for (const [k, name] of Object.entries(LEAVE_CFG.statuses)) if (statusOptionNames.has(canonicalStatus(name))) statusKeys[k] = name;
+  // The Status options are a fixed set: a missing required one is an error, never a fallback.
+  const optional = new Set(LEAVE_CFG.optionalStatuses || []);
+  const missing = Object.entries(LEAVE_CFG.statuses).filter(([k]) => !optional.has(k) && !statusKeys[k]).map(([, name]) => name);
+  if (missing.length) {
+    console.error(`[statuses] Leave requests > ${F.status} is missing required option(s): ${missing.join(', ')}`);
+    throw new Error(tr('srv.statusOptionsMissing', { field: F.status, options: missing.join(', ') }));
+  }
   return { statusKeys, leaveTypes: options(F.leaveType) };
 }
 
@@ -815,7 +868,7 @@ function plannedLeaves(requests, today) {
   }
   return {
     total: [...byStatus.values()].reduce((s, x) => s + x, 0),
-    // Statuses in config order (Approved, Cancellation Pending, Taken, Pending).
+    // Statuses in config order.
     byStatus: statuses.filter((st) => byStatus.has(st)).map((st) => ({ status: st, days: byStatus.get(st) })),
     requests: list.sort((a, b) => a.start.localeCompare(b.start)),
   };
@@ -828,13 +881,11 @@ async function leaveBalance(session) {
   const types = [...new Set([...myEnts.map((e) => e.leaveType), ...myReqs.map((r) => r.leaveType)])].filter(Boolean);
   return {
     today,
-    validityMonths: LEAVE_CFG.allocationValidityMonths,
     typeLabels: typeLabelsOf(myEnts),
     types: types.map((t) => {
       const typeEnts = myEnts.filter((e) => e.leaveType === t).sort((a, b) => a.workYear - b.workYear);
       const b = entitlements.leaveTypeBalance(typeEnts, myReqs.filter((r) => r.leaveType === t), {
         today,
-        validityMonths: LEAVE_CFG.allocationValidityMonths,
         consumingStatuses: LEAVE_CFG.consumingStatuses,
         pendingStatuses: LEAVE_CFG.pendingStatuses,
       });
@@ -853,7 +904,6 @@ async function leaveBalance(session) {
 const RESERVING = [...LEAVE_CFG.consumingStatuses, ...LEAVE_CFG.pendingStatuses];
 const balanceOpts = (today) => ({
   today,
-  validityMonths: LEAVE_CFG.allocationValidityMonths,
   consumingStatuses: LEAVE_CFG.consumingStatuses,
   pendingStatuses: LEAVE_CFG.pendingStatuses,
 });
@@ -895,7 +945,6 @@ function validationContext(session, d, ents, today, excludeId) {
     excludeId,
     leaveTypes: d.leaveTypes,
     reservingStatuses: RESERVING,
-    validityMonths: LEAVE_CFG.allocationValidityMonths,
   };
 }
 
@@ -923,7 +972,7 @@ async function leaveApplyData(session) {
     me: { name: session.name },
     leaveTypes: d.leaveTypes,
     typeLabels: typeLabelsOf(ents),
-    rules: { validityMonths: LEAVE_CFG.allocationValidityMonths },
+    rules: {},
     holidays,
     balances: balancesFor(me, ents, d.records, today),
     myEvents,
@@ -988,10 +1037,8 @@ function cleanRequest(b) {
   };
 }
 
-// Statuses the UI shows; an Approved request whose dates have passed displays as Taken.
-function displayStatus(r, d, today) {
-  const k = leave.keyOf(r.status, d.statusKeys);
-  if (k === 'approved' && r.end && r.end < today) return 'Taken';
+// The status the UI shows: the Base's own.
+function displayStatus(r) {
   return r.status || '(none)';
 }
 
@@ -1001,7 +1048,7 @@ function requestView(r, d, today) {
   return {
     ...rest, dayList: dayView(r),
     attachments: attachments.map((a, i) => ({ name: a.name, size: a.size, href: `/api/leave/attachment?id=${encodeURIComponent(r.id)}&i=${i}` })),
-    days: entitlements.leaveDays(r).reduce((t, x) => t + x.portion, 0), displayStatus: displayStatus(r, d, today),
+    days: entitlements.leaveDays(r).reduce((t, x) => t + x.portion, 0), displayStatus: displayStatus(r),
   };
 }
 
@@ -1010,7 +1057,7 @@ function myActions(r, d, today) {
   const acts = [];
   if (k === 'pending' || k === 'returned') acts.push('withdraw');
   if (k === 'returned') acts.push('resubmit');
-  if (k === 'approved' && d.statusKeys.cancellationPending) acts.push('request_cancel');
+  if (k === 'approved') acts.push('request_cancel');
   return acts;
 }
 function managerActions(r, d) {
@@ -1032,7 +1079,6 @@ async function leaveState(session) {
     today,
     leaveTypes: d.leaveTypes,
     statusKeys: d.statusKeys,
-    missingStatuses: Object.entries(LEAVE_CFG.statuses).filter(([k]) => !d.statusKeys[k]).map(([, v]) => v),
     myRequests: mine
       .sort((a, b) => (b.start || '').localeCompare(a.start || ''))
       .map((r) => ({ ...requestView(r, d, today), actions: myActions(r, d, today) })),
@@ -1148,22 +1194,22 @@ async function leaveSubmit(session, body) {
   };
   // Upload only once the request is valid, so refused requests leave no files behind.
   // One file per request: a new upload replaces any earlier attachment.
-  if (att.file) fields[F.attachment] = [{ file_token: await uploadAttachment(session.token, att.file) }];
+  if (att.file) fields[F.attachment] = [{ file_token: await uploadAttachment(att.file) }];
   let recordId;
   if (existing) {
     // Days first: the request only goes back to Pending approval once its days are right.
-    await syncPeriods(session.token, existing.id, existing.periods, req.dayList);
+    await syncPeriods(session, existing.id, existing.periods, req.dayList);
     fields[F.remarks] = appendLog(existing.remarks, `Resubmitted by ${session.name}`);
-    await updateRecord(session.token, existing.id, fields);
+    await updateRecord(session, existing.id, fields);
     recordId = existing.id;
   } else {
     fields[F.applicant] = [{ id: session.openId }];
-    recordId = (await createRecord(session.token, fields))?.data?.record?.record_id;
+    recordId = (await createRecord(session, fields))?.data?.record?.record_id;
     try {
-      await syncPeriods(session.token, recordId, [], req.dayList);
+      await syncPeriods(session, recordId, [], req.dayList);
     } catch (err) {
       // Its days couldn't be saved: close the request (kept as history, never deleted), then report it.
-      await updateRecord(session.token, recordId, {
+      await updateRecord(session, recordId, {
         [F.status]: baseStatus(d.statusKeys.cancelled),
         [F.cancelReason]: appendLog('', 'Not submitted: saving its days failed'),
       }).catch((e) => console.error('Closing the request after its days failed:', e.message));
@@ -1177,7 +1223,7 @@ async function leaveSubmit(session, body) {
 // Make a request's Leave periods rows cover exactly the days in `wantDays` ([{ date, part }]):
 // periods already right are kept, others are rewritten in place, extra ones are added, and
 // ones no longer needed are unlinked from the request (never deleted).
-async function syncPeriods(token, requestId, have, wantDays) {
+async function syncPeriods(session, requestId, have, wantDays) {
   const key = (p) => `${p.start}|${p.end}|${p.startHalf}|${p.endHalf}`;
   const want = entitlements.dayRuns(wantDays);
   // A stored period only counts as unchanged if its times are right too.
@@ -1193,8 +1239,8 @@ async function syncPeriods(token, requestId, have, wantDays) {
   const change = missing.slice(0, spare.length).map((p, i) => ({ record_id: spare[i].id, fields: fields(p) }));
   const add = missing.slice(spare.length).map((p) => ({ fields: { [PF.request]: [requestId], ...fields(p) } }));
   const unlink = spare.slice(missing.length).map((p) => ({ record_id: p.id, fields: { [PF.request]: [] } }));
-  if (add.length) await batchWrite(token, PERIODS_TABLE_ID, 'batch_create', { records: add });
-  if (change.length || unlink.length) await batchWrite(token, PERIODS_TABLE_ID, 'batch_update', { records: [...change, ...unlink] });
+  if (add.length) await batchWrite(session, PERIODS_TABLE_ID, 'batch_create', { records: add });
+  if (change.length || unlink.length) await batchWrite(session, PERIODS_TABLE_ID, 'batch_update', { records: [...change, ...unlink] });
 }
 
 async function leaveAction(session, body) {
@@ -1233,8 +1279,8 @@ async function leaveAction(session, body) {
   const fields = {};
   switch (action) {
     case 'withdraw':
-      fields[F.status] = S.withdrawn || S.cancelled;
-      fields[F.cancelReason] = appendLog(r.cancelReason, `${S.withdrawn ? 'Withdrawn' : 'Cancelled'} by ${who} before approval${note}`);
+      fields[F.status] = S.withdrawn;
+      fields[F.cancelReason] = appendLog(r.cancelReason, `Withdrawn by ${who} before approval${note}`);
       break;
     case 'request_cancel':
       fields[F.status] = S.cancellationPending;
@@ -1263,7 +1309,7 @@ async function leaveAction(session, body) {
       break;
   }
   if (fields[F.status]) fields[F.status] = baseStatus(fields[F.status]);
-  const lark = await updateRecord(session.token, r.id, fields);
+  await updateRecord(session, r.id, fields);
   return { status: 200, body: { ok: true, recordId: r.id } };
 }
 
@@ -1349,16 +1395,19 @@ const clearSessionCookie = (req) => {
   const secure = req.headers['x-forwarded-proto'] === 'https' || req.socket.encrypted ? '; Secure' : '';
   return `${SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secure}`;
 };
+// Raised when sign-in asks for different scopes, so older sessions sign in again (v2: read-only
+// scopes; writes are made by the app).
+const SESSION_VERSION = 2;
 function getSession(req) {
   const match = new RegExp(`(?:^|;\\s*)${SESSION_COOKIE}=([^;]+)`).exec(req.headers.cookie || '');
   const s = match && openSession(match[1]);
-  if (!s || !(Date.now() < s.e)) return null;
+  if (!s || !(Date.now() < s.e) || s.v !== SESSION_VERSION) return null;
   return { token: s.t, expiresAt: s.e, openId: s.o, name: s.n };
 }
 function sessionCookie(req, session) {
   const secure = req.headers['x-forwarded-proto'] === 'https' || req.socket.encrypted ? '; Secure' : '';
   const maxAge = Math.max(0, Math.floor((session.expiresAt - Date.now()) / 1000));
-  const value = sealSession({ t: session.token, e: session.expiresAt, o: session.openId, n: session.name });
+  const value = sealSession({ v: SESSION_VERSION, t: session.token, e: session.expiresAt, o: session.openId, n: session.name });
   return `${SESSION_COOKIE}=${value}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAge}${secure}`;
 }
 
@@ -1391,6 +1440,15 @@ module.exports = handler;
 module.exports._internal = { periodStartMs, periodEndMs,
   cleanRequest, linkIdsOf, normalizePeriod, normalizeRecord, requestsFromPeriods, syncPeriods,
   maskLarkIds, callLabel, PF, F,
+  createRecord, updateRecord, uploadAttachment, resetAppToken,
+  leaveAction, myActions, managerActions, isApproverNow, sealSession, getSession, sessionCookie, EF,
+  // Tests only: forget cached Lark answers (field lists, searches, status options).
+  resetCaches: () => {
+    queryCache.clear(); tableFieldCache.clear();
+    fieldsCache = { promise: null, at: 0 }; employeeFields = { promise: null, at: 0 };
+    statusOptionNames = new Map(); appToken = null;
+  },
+  entitlementFromRow, NF, requestsCutoff, validityMonthsOf, longestValidityOf, projectedBalances, balancesFor,
 };
 
 async function handle(req, res) {

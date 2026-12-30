@@ -39,7 +39,8 @@
       if (window.tt.requestAccess) {
         window.tt.requestAccess({
           appID: appId,
-          scopeList: ['base:record:retrieve', 'base:record:create', 'base:record:update', 'base:field:read', 'bitable:app'],
+          // Read only: every write to the Base is made by the app itself, after the server's checks.
+          scopeList: ['base:record:retrieve', 'base:record:read', 'base:field:read', 'bitable:app:readonly'],
           success: (res) => signIn(res.code),
           fail: (err) => {
             if (err.errno === 103) callRequestAuthCode(appId); // client too old for requestAccess
